@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import logging
+import queue
 from dataclasses import dataclass
-from logging.handlers import RotatingFileHandler
+from logging.handlers import QueueHandler, QueueListener, RotatingFileHandler
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
@@ -16,6 +17,7 @@ from .ble_client import ZeekrBleClient
 from .const import (
     CONF_DEVICE_ADDRESS,
     CONF_GRID_POWER_INVERTED,
+    CONF_SOLAR_GRID_EXCLUDES_CHARGER,
     CONF_HEARTBEAT_STALE_THRESHOLD,
     CONF_RECONNECT_INITIAL_DELAY,
     CONF_RECONNECT_MAX_ATTEMPTS,
@@ -25,7 +27,6 @@ from .const import (
     CONF_SOLAR_BATTERY_SOC_ENTITY,
     CONF_SOLAR_GRID_POWER_ENTITY,
     DEFAULT_MAX_CHARGE_RATE,
-    DOMAIN,
 )
 from .coordinator import ZeekrChargerCoordinator
 from .solar_controller import ZeekrSolarController
@@ -94,7 +95,7 @@ _LEGACY_UNIQUE_ID_MAP = {
 DEBUG_LOG_FILENAME = "zeekr_charger.log"
 
 
-def _attach_debug_file_handler(path: str) -> None:
+def _attach_debug_file_handler(path: str) -> QueueListener | None:
     """Mirror this integration's DEBUG output to its own log file.
 
     Home Assistant OS 2026.7 does not write config/home-assistant.log and the
@@ -103,28 +104,58 @@ def _attach_debug_file_handler(path: str) -> None:
     here a guessing game. Only attached when our logger is actually at DEBUG,
     so normal installs pay nothing.
 
-    Runs in an executor: opening the file is blocking I/O.
+    The file handler sits behind a QueueHandler/QueueListener pair, so the
+    actual write happens on a background thread. It used to write inline,
+    which meant blocking file I/O on the event loop for every raw RX chunk —
+    perturbing the very BLE timing the log exists to measure, and doing a
+    synchronous rename + reopen inside the notification callback on rotation.
+
+    Returns the listener so it can be stopped on unload. Runs in an executor:
+    opening the file is blocking I/O.
     """
     logger = logging.getLogger(__package__)
     if any(getattr(h, "_zeekr_debug_handler", False) for h in logger.handlers):
-        return
-    handler = RotatingFileHandler(path, maxBytes=2_000_000, backupCount=2)
-    handler.setFormatter(
+        return None
+    file_handler = RotatingFileHandler(path, maxBytes=2_000_000, backupCount=2)
+    file_handler.setFormatter(
         logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
     )
+    file_handler.setLevel(logging.DEBUG)
+
+    log_queue: queue.SimpleQueue = queue.SimpleQueue()
+    listener = QueueListener(log_queue, file_handler, respect_handler_level=True)
+    listener.start()
+
+    handler = QueueHandler(log_queue)
     handler.setLevel(logging.DEBUG)
     handler._zeekr_debug_handler = True  # marker so we only attach once
     logger.addHandler(handler)
     logger.info("Zeekr debug log started at %s", path)
+    return listener
+
+
+def _detach_debug_file_handler(listener: QueueListener | None) -> None:
+    """Remove the queued debug handler and stop its background thread."""
+    logger = logging.getLogger(__package__)
+    for handler in list(logger.handlers):
+        if getattr(handler, "_zeekr_debug_handler", False):
+            logger.removeHandler(handler)
+            handler.close()
+    if listener is not None:
+        listener.stop()
 
 
 @dataclass
 class ZeekrRuntimeData:
-    """Runtime objects stored in hass.data for a config entry."""
+    """Runtime objects for a config entry, held on entry.runtime_data."""
 
     client: ZeekrBleClient
     coordinator: ZeekrChargerCoordinator
     solar_controller: ZeekrSolarController
+    log_listener: QueueListener | None = None
+
+
+type ZeekrConfigEntry = ConfigEntry[ZeekrRuntimeData]
 
 
 async def _async_migrate_legacy_unique_ids(hass: HomeAssistant, entry: ConfigEntry) -> None:
@@ -168,6 +199,9 @@ def _apply_options(entry: ConfigEntry, runtime: ZeekrRuntimeData) -> None:
     runtime.solar_controller.settings.grid_power_inverted = bool(
         options.get(CONF_GRID_POWER_INVERTED, False)
     )
+    runtime.solar_controller.settings.grid_excludes_charger = bool(
+        options.get(CONF_SOLAR_GRID_EXCLUDES_CHARGER, False)
+    )
     if options.get(CONF_RESPONSE_TIMEOUT):
         runtime.client.set_response_timeout(float(options[CONF_RESPONSE_TIMEOUT]))
     runtime.client.set_reconnection_config(
@@ -194,12 +228,11 @@ def _apply_options(entry: ConfigEntry, runtime: ZeekrRuntimeData) -> None:
     )
 
 
-async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+async def async_setup_entry(hass: HomeAssistant, entry: ZeekrConfigEntry) -> bool:
     """Set up a Zeekr charger from a config entry."""
-    hass.data.setdefault(DOMAIN, {})
-
+    log_listener: QueueListener | None = None
     if _LOGGER.isEnabledFor(logging.DEBUG):
-        await hass.async_add_executor_job(
+        log_listener = await hass.async_add_executor_job(
             _attach_debug_file_handler, hass.config.path(DEBUG_LOG_FILENAME)
         )
 
@@ -215,44 +248,75 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     client = ZeekrBleClient(hass=hass, address=address, serial=serial)
     if not await client.async_connect():
         await client.async_disconnect()
+        _detach_debug_file_handler(log_listener)
         raise ConfigEntryNotReady(f"Failed to connect to charger {serial}")
 
-    coordinator = ZeekrChargerCoordinator(hass, client)
-    await coordinator.async_config_entry_first_refresh()
+    # Everything from here on can raise. The client is already connected with
+    # its monitor and heartbeat tasks running, and if we let an exception
+    # escape without tearing it down, that connection is orphaned — HA then
+    # retries setup and connects a second time to a charger with one BLE slot.
+    try:
+        coordinator = ZeekrChargerCoordinator(hass, client, config_entry=entry)
+        await coordinator.async_config_entry_first_refresh()
 
-    solar_controller = ZeekrSolarController(hass, coordinator)
-    solar_controller.settings.max_current_a = (
-        coordinator.data.get("current_config", {}).get("grid_capacity_a")
-        or DEFAULT_MAX_CHARGE_RATE
-    )
-    # Sensors read the controller's live status through the coordinator.
-    coordinator.solar_controller = solar_controller
+        solar_controller = ZeekrSolarController(hass, coordinator)
+        solar_controller.settings.max_current_a = (
+            (coordinator.data or {}).get("current_config", {}).get("grid_capacity_a")
+            or DEFAULT_MAX_CHARGE_RATE
+        )
+        # Sensors read the controller's live status through the coordinator.
+        coordinator.solar_controller = solar_controller
 
-    runtime = ZeekrRuntimeData(
-        client=client, coordinator=coordinator, solar_controller=solar_controller
-    )
-    _apply_options(entry, runtime)
-    solar_controller.start()
+        runtime = ZeekrRuntimeData(
+            client=client,
+            coordinator=coordinator,
+            solar_controller=solar_controller,
+            log_listener=log_listener,
+        )
+        _apply_options(entry, runtime)
+        solar_controller.start()
 
-    hass.data[DOMAIN][entry.entry_id] = runtime
+        entry.runtime_data = runtime
+        entry.async_on_unload(entry.add_update_listener(_async_options_updated))
+        await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    except Exception:
+        await client.async_disconnect()
+        _detach_debug_file_handler(log_listener)
+        raise
 
-    entry.async_on_unload(entry.add_update_listener(_async_options_updated))
-    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     return True
 
 
-async def _async_options_updated(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Apply updated options live — no BLE teardown needed for any of them."""
-    runtime: ZeekrRuntimeData | None = hass.data.get(DOMAIN, {}).get(entry.entry_id)
-    if runtime:
-        _apply_options(entry, runtime)
+async def _async_options_updated(hass: HomeAssistant, entry: ZeekrConfigEntry) -> None:
+    """Apply updated options live, reloading only when we genuinely must."""
+    runtime: ZeekrRuntimeData | None = getattr(entry, "runtime_data", None)
+    if runtime is None:
+        return
+
+    # The BLE address is the one option that cannot be applied to a live
+    # session — it decides which device we are connected to. Without this,
+    # a user fixing a failed discovery by pasting the MAC saw nothing happen
+    # and reasonably concluded the field did nothing.
+    new_address = (entry.options.get(CONF_DEVICE_ADDRESS) or "").strip()
+    if new_address and new_address.upper() != (runtime.client.address or "").upper():
+        _LOGGER.info("BLE address option changed; reloading entry")
+        hass.async_create_task(hass.config_entries.async_reload(entry.entry_id))
+        return
+
+    _apply_options(entry, runtime)
 
 
-async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+async def async_unload_entry(hass: HomeAssistant, entry: ZeekrConfigEntry) -> bool:
     """Unload a Zeekr charger config entry."""
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
-    runtime: ZeekrRuntimeData | None = hass.data[DOMAIN].pop(entry.entry_id, None)
+    if not unload_ok:
+        # Leave the runtime in place: HA still considers the entry loaded, and
+        # tearing down the BLE client here would strand it with no way back.
+        return False
+
+    runtime: ZeekrRuntimeData | None = getattr(entry, "runtime_data", None)
     if runtime:
         await runtime.solar_controller.stop()
         await runtime.coordinator.async_shutdown()
-    return unload_ok
+        _detach_debug_file_handler(runtime.log_listener)
+    return True

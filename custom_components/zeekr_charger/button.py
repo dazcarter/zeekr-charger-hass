@@ -5,13 +5,11 @@ from __future__ import annotations
 import logging
 
 from homeassistant.components.button import ButtonEntity, ButtonEntityDescription
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import DOMAIN
-from .coordinator import ZeekrChargerCoordinator
+from . import ZeekrConfigEntry
 from .entity import ZeekrChargerEntity
 
 _LOGGER = logging.getLogger(__name__)
@@ -44,11 +42,11 @@ BUTTONS: tuple[ButtonEntityDescription, ...] = (
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: ZeekrConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up Zeekr charger buttons."""
-    coordinator: ZeekrChargerCoordinator = hass.data[DOMAIN][entry.entry_id].coordinator
+    coordinator = entry.runtime_data.coordinator
     async_add_entities(ZeekrButton(coordinator, description) for description in BUTTONS)
 
 

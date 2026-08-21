@@ -105,7 +105,7 @@ class FakeCoordinator:
         self.refreshes += 1
 
 
-def build(grid_w=None, soc=None, car_connected=True, limit=None, **settings):
+def build(grid_w=None, soc=None, car_connected=True, limit=None, draw_a=None, **settings):
     values = {}
     if grid_w is not None:
         values["sensor.grid"] = str(grid_w)
@@ -116,6 +116,7 @@ def build(grid_w=None, soc=None, car_connected=True, limit=None, **settings):
     data = {
         "heartbeat_state": {"car_connected": car_connected},
         "power_status": {"configured_limit_amps": limit} if limit is not None else {},
+        "telemetry": {"current_a": draw_a} if draw_a is not None else {},
     }
     coordinator = FakeCoordinator(client, data)
     ctrl = solar_controller.ZeekrSolarController(hass, coordinator)
@@ -133,24 +134,56 @@ def run(coro):
 
 
 class TestSurplusMath(unittest.TestCase):
-    def test_export_yields_surplus(self):
-        # -4600W on the grid = exporting 4600W = 20A at 230V
+    """A grid-tail sensor reading is a residual, so the target is the present
+    draw plus that residual — not the residual alone. Reading it as an absolute
+    setpoint made the loop settle on half the available surplus."""
+
+    def test_export_adds_to_present_draw(self):
+        # Drawing 6A (1380W) and still exporting 4600W means ~6000W is really
+        # available: 6A + 20A = 26A, not 20A.
         ctrl, _client, _c = build(grid_w=-4600, limit=6)
         run(ctrl._tick())
         self.assertEqual(ctrl.status.available_surplus_w, 4600)
-        self.assertEqual(ctrl.status.target_current_a, 20)
+        self.assertEqual(ctrl.status.target_current_a, 26)
 
-    def test_import_yields_negative_surplus(self):
+    def test_import_backs_off_from_present_draw(self):
+        # Drawing 16A but importing 822W: back off ~3.6A, don't swing negative.
         ctrl, _client, _c = build(grid_w=822, limit=16)
         run(ctrl._tick())
         self.assertEqual(ctrl.status.available_surplus_w, -822)
-        self.assertLess(ctrl.status.target_current_a, 0)
+        self.assertEqual(ctrl.status.target_current_a, 12)
+
+    def test_equilibrium_is_the_full_surplus(self):
+        """The fixed point must be all of the surplus, not half of it.
+
+        Drawing 30A with the grid netting to zero means the PV is supplying
+        exactly the car. The loop must hold there. The old absolute-setpoint
+        form settled at 15A and left half the solar going to the grid.
+        """
+        ctrl, client, _c = build(grid_w=0, limit=30, draw_a=30)
+        run(ctrl._tick())
+        self.assertEqual(ctrl.status.target_current_a, 30)
+        self.assertEqual(client.current_limits, [], "already at equilibrium")
+
+    def test_uses_actual_draw_not_the_cap(self):
+        """The limit is a cap; a car taking less would make us overshoot."""
+        ctrl, _client, _c = build(grid_w=-2300, limit=32, draw_a=8)
+        run(ctrl._tick())
+        self.assertEqual(ctrl.status.target_current_a, 18)  # 8A drawn + 10A spare
+
+    def test_grid_sensor_excluding_charger_is_absolute(self):
+        """A sensor that never sees the car reports the whole figure already."""
+        ctrl, _client, _c = build(
+            grid_w=-4600, limit=6, draw_a=6, grid_excludes_charger=True
+        )
+        run(ctrl._tick())
+        self.assertEqual(ctrl.status.target_current_a, 20)
 
     def test_inverted_sign_convention(self):
         ctrl, _client, _c = build(grid_w=4600, limit=6, grid_power_inverted=True)
         run(ctrl._tick())
         self.assertEqual(ctrl.status.available_surplus_w, 4600)
-        self.assertEqual(ctrl.status.target_current_a, 20)
+        self.assertEqual(ctrl.status.target_current_a, 26)
 
     def test_unavailable_grid_sensor_clears_status(self):
         ctrl, client, _c = build(grid_w=None, limit=16)
@@ -171,6 +204,19 @@ class TestBatteryPriority(unittest.TestCase):
         self.assertTrue(ctrl.status.withheld_for_battery_priority)
         self.assertEqual(client.current_limits, [])
 
+    def test_withholding_targets_zero_not_no_change(self):
+        """Withheld means the car gets nothing.
+
+        Under the delta arithmetic a surplus of zero would otherwise read as
+        "hold the current draw", quietly letting the car charge straight
+        through the home battery's priority window.
+        """
+        ctrl, _client, _c = build(
+            grid_w=-4600, soc=48, limit=16, draw_a=16, battery_priority_soc=80
+        )
+        run(ctrl._tick())
+        self.assertEqual(ctrl.status.target_current_a, 0)
+
     def test_surplus_released_at_threshold(self):
         ctrl, _client, _c = build(
             grid_w=-4600, soc=85, limit=6, battery_priority_soc=80
@@ -188,7 +234,8 @@ class TestStepLimiting(unittest.TestCase):
         self.assertEqual(client.current_limits, [(None, 8)])
 
     def test_ramps_down_by_step_only(self):
-        ctrl, client, _c = build(grid_w=-1610, limit=16)  # target 7A
+        # Importing 1610W while drawing 16A -> target 9A, one 2A step down.
+        ctrl, client, _c = build(grid_w=1610, limit=16)
         run(ctrl._tick())
         self.assertEqual(client.current_limits, [(None, 14)])
 
@@ -198,19 +245,20 @@ class TestStepLimiting(unittest.TestCase):
         self.assertEqual(client.current_limits, [(None, 32)])
 
     def test_no_write_when_already_at_target(self):
-        ctrl, client, _c = build(grid_w=-3680, limit=16)  # target exactly 16A
+        # Grid balanced at zero while drawing 16A: nothing to correct.
+        ctrl, client, _c = build(grid_w=0, limit=16)
         run(ctrl._tick())
         self.assertEqual(client.current_limits, [])
 
 
 class TestDebounce(unittest.TestCase):
     def test_insufficient_surplus_does_not_stop_immediately(self):
-        ctrl, client, _c = build(grid_w=500, limit=16)
+        ctrl, client, _c = build(grid_w=3000, limit=16)
         run(ctrl._tick())
         self.assertEqual(client.stop_calls, 0, "must not stop on first low reading")
 
     def test_stops_after_sustained_insufficient_surplus(self):
-        ctrl, client, _c = build(grid_w=500, limit=16)
+        ctrl, client, _c = build(grid_w=3000, limit=16)
         run(ctrl._tick())
         # Backdate the debounce start past the pause window
         ctrl._insufficient_since -= const.SOLAR_PAUSE_DEBOUNCE_SECONDS + 1
@@ -219,7 +267,7 @@ class TestDebounce(unittest.TestCase):
         self.assertTrue(ctrl.status.paused_for_insufficient_solar)
 
     def test_does_not_resume_immediately_after_pause(self):
-        ctrl, client, _c = build(grid_w=500, limit=16)
+        ctrl, client, _c = build(grid_w=3000, limit=16)
         run(ctrl._tick())
         ctrl._insufficient_since -= const.SOLAR_PAUSE_DEBOUNCE_SECONDS + 1
         run(ctrl._tick())
@@ -229,7 +277,7 @@ class TestDebounce(unittest.TestCase):
         self.assertEqual(client.start_calls, 0, "must debounce before resuming")
 
     def test_resumes_after_sustained_surplus(self):
-        ctrl, client, _c = build(grid_w=500, limit=16)
+        ctrl, client, _c = build(grid_w=3000, limit=16)
         run(ctrl._tick())
         ctrl._insufficient_since -= const.SOLAR_PAUSE_DEBOUNCE_SECONDS + 1
         run(ctrl._tick())
@@ -248,7 +296,7 @@ class TestActuationGating(unittest.TestCase):
         ctrl, client, _c = build(grid_w=-4600, limit=6, car_connected=False)
         run(ctrl._tick())
         self.assertEqual(ctrl.status.available_surplus_w, 4600)
-        self.assertEqual(ctrl.status.target_current_a, 20)
+        self.assertEqual(ctrl.status.target_current_a, 26)
         self.assertEqual(client.current_limits, [])
         self.assertEqual(client.stop_calls, 0)
 
@@ -256,7 +304,7 @@ class TestActuationGating(unittest.TestCase):
         ctrl, client, _c = build(grid_w=-4600, limit=6)
         ctrl.settings.enabled = False
         run(ctrl._tick())
-        self.assertEqual(ctrl.status.target_current_a, 20)
+        self.assertEqual(ctrl.status.target_current_a, 26)
         self.assertEqual(client.current_limits, [])
 
     def test_nothing_happens_while_disconnected(self):

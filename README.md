@@ -77,7 +77,74 @@ sufficient surplus, so passing clouds don't flap the session. The surplus and
 target-current sensors populate even with the feature off, so you can sanity
 check it before arming it.
 
+**Where your grid sensor sits matters.** The normal case is a whole-home grid
+import/export sensor, which measures the charger's own draw along with
+everything else. That makes its reading a *residual*: once the car is pulling,
+its load has already been netted off, so the figure is how much to change the
+limit by, not what to set it to. The loop accounts for that. If instead your
+sensor never sees the charger (its own circuit, or a CT on the inverter rather
+than the grid tail), tick **"Grid sensor does not measure the charger's own
+draw"** in the options — otherwise the loop will ramp to maximum.
+
 ## What changed
+
+### 1.4.0 — audit fixes
+
+A full code audit against the live unit. The headline items:
+
+**The solar loop only ever used half your surplus.** The target current was
+computed from the grid sensor's reading as an absolute setpoint, but on a
+whole-home grid sensor that reading is a residual — the car's own draw has
+already been netted off. With true surplus `S` and the car drawing `D`, the
+sensor reads `S - D`, and the loop settled where `S - D == D`, i.e. `D = S/2`.
+It also paused charging at twice the intended threshold. The target is now the
+present draw plus the residual, and it uses live telemetry current rather than
+the configured cap so a car taking less than its limit doesn't cause overshoot.
+See the grid-sensor note under [Solar-surplus charging](#solar-surplus-charging).
+
+**Two BLE connections could exist at once.** Force Reconnect ran its own
+teardown-and-connect with no mutual exclusion against the automatic backoff
+loop, and a second connect overwrote `self._client` while the first was still
+live. That orphaned a connection on a charger with exactly one BLE slot — the
+likely cause of the "only auth still answers" state that needs a power cycle.
+Session setup is now serialized and always tears down any existing client
+first. Setup failures after a successful connect also tear down properly
+instead of leaking the client and its background tasks.
+
+**Per-session state survived disconnects.** The frame reassembler, the
+late-response cache and pending request futures were never cleared, so a
+half-received frame could corrupt the first frame of the next session and a
+cached reply from a dead session could be served as current data.
+
+**A dead charger looked healthy.** The coordinator swallowed every error and
+entity availability was hardcoded `True`, so a charger that was powered off or
+wedged showed every sensor frozen at its last plausible value forever. There is
+now a bounded grace window (5 minutes) before the coordinator reports failure,
+and repeated authentication failure raises a reauth repair card telling you to
+power cycle the unit.
+
+**Polling ran at half its configured rate.** Measured on the live unit: 64
+completed cycles in 2071 s — ~32 s per cycle against a 15 s interval, with
+nothing timing out. Four sequential nudged round-trips simply cost that much.
+Charge mode and grid-current config now refresh every 4th cycle instead of
+every cycle, a wall-clock budget caps the cycle, static config refetches are
+throttled, and the interval is an honest 30 s.
+
+**`bleak` is no longer pinned in `manifest.json`.** It and
+`bleak-retry-connector` come from Home Assistant core via `bluetooth_adapters`;
+declaring our own constraint invited pip to resolve a different version and
+break HA's entire Bluetooth stack.
+
+Also: the WiFi password is no longer parsed into memory or written to the debug
+log; the direct `BleakScanner` fallback is gone (it can't see ESPHome proxies
+and contends with HA's adapter); disconnects are detected immediately via
+bleak's callback rather than a 10 s poll; the config flow validates the
+connection before creating an entry; device model and software version refresh
+instead of being frozen at setup; time sync respects DST; the frame reassembler
+no longer drops a second frame sharing a buffer; and there is a diagnostics
+download.
+
+### 1.3.x — protocol corrections
 
 Findings from a full day of live debugging plus static analysis of the vendor
 Android app. Full detail in [protocol.md](protocol.md) appendices A and B.
@@ -169,9 +236,15 @@ Layered so the protocol is testable without hardware: `protocol.py` (pure
 frame building/parsing, no HA or Bleak imports) → `ble_client.py` (transport,
 session, reconnection) → coordinator and entities.
 
+Diagnostics (Settings → Devices & Services → Zeekr Charger → ⋮ → Download
+diagnostics) dump the per-opcode RX counts, which opcodes are resting or
+retired, and the full coordinator payload, with the BLE MAC and network
+identifiers redacted.
+
 ```bash
-python tests/test_protocol.py          # 45 tests — framing, parsers, reassembly
-python tests/test_solar_controller.py  # 17 tests — PV-diversion control logic
+python tests/test_protocol.py          # framing, parsers, reassembly
+python tests/test_solar_controller.py  # PV-diversion control logic
+python tests/test_ble_client.py        # session state machine, request/response
 ```
 
 Both suites stub Home Assistant, so they run on a bare Python install. Parser

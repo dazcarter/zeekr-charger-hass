@@ -13,7 +13,6 @@ from homeassistant.components.sensor import (
     SensorEntityDescription,
     SensorStateClass,
 )
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
     EntityCategory,
     UnitOfElectricCurrent,
@@ -23,11 +22,11 @@ from homeassistant.const import (
     UnitOfTemperature,
     UnitOfTime,
 )
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import protocol
-from .const import DOMAIN
+from . import ZeekrConfigEntry
 from .coordinator import ZeekrChargerCoordinator
 from .entity import ZeekrChargerEntity
 
@@ -103,6 +102,15 @@ def _heartbeat_age(coordinator: ZeekrChargerCoordinator) -> float | None:
         "seconds_since_last_heartbeat"
     )
     return round(float(seconds), 1) if seconds is not None else None
+
+
+def _charger_temperature(coordinator: ZeekrChargerCoordinator) -> int | None:
+    # Explicit None checks, not `or`: 0 degC is a real reading and an `or`
+    # chain silently discarded it in favour of the other source.
+    value = _data(coordinator).get("heartbeat_state", {}).get("temperature_c")
+    if value is not None:
+        return value
+    return _data(coordinator).get("telemetry", {}).get("temperature_c")
 
 
 def _solar_status(coordinator: ZeekrChargerCoordinator):
@@ -233,8 +241,7 @@ SENSORS: tuple[ZeekrSensorDescription, ...] = (
         native_unit_of_measurement=UnitOfTemperature.CELSIUS,
         device_class=SensorDeviceClass.TEMPERATURE,
         state_class=SensorStateClass.MEASUREMENT,
-        value_fn=lambda c: _data(c).get("heartbeat_state", {}).get("temperature_c")
-        or _data(c).get("telemetry", {}).get("temperature_c"),
+        value_fn=_charger_temperature,
     ),
     ZeekrSensorDescription(
         key="session_runtime",
@@ -373,9 +380,6 @@ SENSORS: tuple[ZeekrSensorDescription, ...] = (
             "charging_session_duration_s": _data(c)
             .get("heartbeat_stats", {})
             .get("charging_session_duration"),
-            "heartbeat_send_variant": _data(c)
-            .get("heartbeat_stats", {})
-            .get("heartbeat_send_variant"),
         },
     ),
     ZeekrSensorDescription(
@@ -481,11 +485,11 @@ SENSORS: tuple[ZeekrSensorDescription, ...] = (
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: ZeekrConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up Zeekr charger sensors."""
-    coordinator: ZeekrChargerCoordinator = hass.data[DOMAIN][entry.entry_id].coordinator
+    coordinator = entry.runtime_data.coordinator
     entities: list[SensorEntity] = [
         ZeekrSensor(coordinator, description) for description in SENSORS
     ]
@@ -526,20 +530,30 @@ class ZeekrTotalEnergySensor(ZeekrChargerEntity, RestoreSensor):
         )
         self._total: float = 0.0
         self._last_session: float | None = None
+        self._attr_native_value: float = 0.0
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
         last = await self.async_get_last_sensor_data()
         if last is not None and last.native_value is not None:
             self._total = float(last.native_value)
+        self._attr_native_value = round(self._total, 3)
         # _last_session stays None so the first reading only seeds (no double count).
 
-    @property
-    def native_value(self) -> float:
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        """Fold the charger's resetting session counter into the lifetime total.
+
+        This runs on coordinator updates rather than inside native_value.
+        Accumulating in a property meant the total advanced as a side effect of
+        anything that read the state, and stopped advancing if the entity was
+        never written — neither of which a TOTAL_INCREASING sensor should do.
+        """
         session = (self.coordinator.data or {}).get("telemetry", {}).get(
             "session_energy_kwh"
         )
         self._total, self._last_session = protocol.accumulate_lifetime_energy(
             self._total, self._last_session, session
         )
-        return round(self._total, 3)
+        self._attr_native_value = round(self._total, 3)
+        super()._handle_coordinator_update()

@@ -29,7 +29,7 @@ import json
 import logging
 import struct
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import IntEnum
 from typing import Any, Optional
 
@@ -160,6 +160,9 @@ class ParsedFrame:
     token: bytes
     payload: bytes
     tail: bytes = b""
+    # Bytes of the input this frame consumed. The reassembler uses it to find
+    # the start of a following frame when two arrive in one buffer.
+    consumed: int = 0
 
 
 @dataclass
@@ -316,6 +319,7 @@ def parse_frame(data: bytes) -> ParsedFrame:
             token=data[8:16],
             payload=payload,
             tail=tail,
+            consumed=payload_end + len(tail),
         )
 
     if sof == SOF_REQUEST:
@@ -329,9 +333,22 @@ def parse_frame(data: bytes) -> ParsedFrame:
             checksum=None,
             token=data[-8:],
             payload=data[8:-8] if len(data) > 16 else b"",
+            consumed=len(data),
         )
 
     raise ValueError(f"unknown SOF 0x{sof:02X}")
+
+
+def _buffer_key(sender: Any) -> Any:
+    """Stable per-characteristic key for the reassembler's buffers.
+
+    bleak hands the notification callback a BleakGATTCharacteristic, and a
+    fresh instance of it on every reconnect. Keying on the object itself grew
+    the buffer dict by one entry per characteristic per reconnect forever, so
+    prefer the numeric handle where one is available.
+    """
+    handle = getattr(sender, "handle", None)
+    return handle if handle is not None else sender
 
 
 class FrameReassembler:
@@ -344,9 +361,19 @@ class FrameReassembler:
     def __init__(self) -> None:
         self._buffers: dict[Any, bytearray] = {}
 
+    def reset(self) -> None:
+        """Drop all buffered state.
+
+        Called on disconnect: a half-received frame from a dead session must
+        never be prepended to the first chunk of the next one. Also releases
+        the per-characteristic buffers, whose keys are fresh objects on every
+        reconnect and would otherwise accumulate for the process lifetime.
+        """
+        self._buffers.clear()
+
     def feed(self, sender: Any, chunk: bytes) -> list[bytes]:
         """Feed one notification chunk; return any complete frames."""
-        buf = self._buffers.setdefault(sender, bytearray())
+        buf = self._buffers.setdefault(_buffer_key(sender), bytearray())
         frames: list[bytes] = []
 
         # A new frame starting while the buffer holds data means the old
@@ -370,16 +397,22 @@ class FrameReassembler:
 
         buf.extend(chunk)
 
-        try:
-            parse_frame(bytes(buf))
-        except ValueError:
-            # Not complete yet — keep accumulating, but never indefinitely.
-            if len(buf) > MAX_FRAME_BUFFER:
-                _LOGGER.warning("Frame buffer overflow (%d bytes), clearing", len(buf))
-                buf.clear()
-        else:
-            frames.append(bytes(buf))
-            buf.clear()
+        # Drain every complete frame the buffer holds, not just the first.
+        # Two frames can share a chunk (the tail of one and the head of the
+        # next), and returning only the leading frame silently discarded the
+        # remainder along with the rest of the buffer.
+        while buf:
+            try:
+                pf = parse_frame(bytes(buf))
+            except ValueError:
+                # Not complete yet — keep accumulating, but never indefinitely.
+                if len(buf) > MAX_FRAME_BUFFER:
+                    _LOGGER.warning("Frame buffer overflow (%d bytes), clearing", len(buf))
+                    buf.clear()
+                break
+            consumed = pf.consumed or len(buf)
+            frames.append(bytes(buf[:consumed]))
+            del buf[:consumed]
 
         return frames
 
@@ -805,6 +838,11 @@ def parse_wifi_status(payload: bytes, tail: bytes = b"") -> dict[str, Any]:
     SSID and password arrive as "ssid\\npassword" framed with 0x02/0x03
     control bytes. The data-format byte has been observed as 0x01, 0x02, and
     0x68 (newer firmware) — all mean connected/valid.
+
+    The password is deliberately NOT returned. Nothing in the integration needs
+    it, and anything placed in this dict lives in coordinator memory and is one
+    careless attribute or diagnostics dump away from the recorder database or a
+    GitHub issue. Only whether one is set is reported.
     """
     full = payload + (tail or b"")
     result: dict[str, Any] = {}
@@ -847,8 +885,7 @@ def parse_wifi_status(payload: bytes, tail: bytes = b"") -> dict[str, Any]:
         pwd = pwd.strip("".join(chr(c) for c in range(0x20)))
         if ssid:
             result["ssid"] = ssid
-        if pwd:
-            result["password"] = pwd
+        result["password_set"] = bool(pwd)
     elif body:
         result["ssid_or_value"] = body
 
@@ -906,61 +943,3 @@ def charge_mode_name(mode: Optional[int]) -> Optional[str]:
     if mode is None:
         return None
     return CHARGE_MODE_NAMES.get(mode, f"Unknown Mode (0x{mode:02X})")
-
-
-def parse_tlv_response(payload: bytes) -> dict[str, Any]:
-    """Parse a TLV response ([Type 1B][Length 1B][Value...]; length 0xFF means
-    the next two LE bytes carry the real length). Falls back from JSON."""
-    result: dict[str, Any] = {}
-    if len(payload) == 1:
-        return {"status_byte": payload[0]}
-
-    if payload.startswith(b"{") or b'"' in payload:
-        json_str = extract_json_from_payload(payload)
-        if json_str:
-            try:
-                result.update(json.loads(json_str))
-                return result
-            except json.JSONDecodeError:
-                pass
-
-    tag_names = {
-        0x01: "serial_number",
-        0x02: "model",
-        0x03: "manufacturer",
-        0x04: "firmware_version",
-        0x05: "hardware_version",
-        0x06: "production_date",
-        0x07: "rated_charging_current_a",
-        0x08: "rated_power_w",
-        0x09: "c_board_software_version",
-        0x0A: "device_type",
-        0x0B: "mac_address",
-        0x0C: "ip_address",
-    }
-
-    i = 0
-    while i + 2 <= len(payload):
-        tag = payload[i]
-        length = payload[i + 1]
-        i += 2
-        if length == 0xFF:
-            if i + 2 > len(payload):
-                break
-            length = int.from_bytes(payload[i : i + 2], "little")
-            i += 2
-        if i + length > len(payload):
-            break
-        value = payload[i : i + length]
-        i += length
-
-        if value and all(32 <= b <= 126 for b in value):
-            result[tag_names.get(tag, f"field_{tag:02X}")] = value.decode("ascii")
-        elif tag == 0x88 and len(value) <= 4:
-            result["max_current_capacity_a"] = int.from_bytes(value, "little")
-        elif tag == 0xDD and len(value) <= 4:
-            result["present_current_limit_a"] = int.from_bytes(value, "little")
-        else:
-            result[f"field_{tag:02X}_hex"] = value.hex()
-
-    return result

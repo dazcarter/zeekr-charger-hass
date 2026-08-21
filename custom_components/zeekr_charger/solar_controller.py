@@ -13,6 +13,20 @@ without any consumption model.
 Sign convention: by default negative grid power = exporting (surplus).
 Installations whose sensor reports export as positive can flip
 settings.grid_power_inverted.
+
+Where the grid sensor sits matters, and gets the arithmetic wrong if ignored.
+The usual placement is the grid tail, which measures everything on the
+premises *including* the charger. Under that placement the reading is a
+residual: once the car is drawing, its own load has already been subtracted
+out, so the surplus figure is not the target current — it is the amount by
+which the target should change. Treating it as an absolute setpoint makes the
+loop converge on half the available surplus (draw D, true surplus S: the
+reading is S - D, and settling where S - D == D gives D = S/2).
+
+Some installs instead have a sensor that never sees the charger at all (its
+own circuit, a CT upstream of the charger's feed). There the reading really is
+an absolute figure and must not be added to the present draw, or the loop
+ramps to maximum. settings.grid_excludes_charger selects that behaviour.
 """
 
 from __future__ import annotations
@@ -45,6 +59,9 @@ class SolarControllerSettings:
     grid_power_entity_id: str | None = None
     battery_soc_entity_id: str | None = None
     grid_power_inverted: bool = False  # True when positive = exporting
+    # True when the grid sensor does NOT see the charger's own draw — see the
+    # module docstring. Default False: a grid-tail sensor is the normal case.
+    grid_excludes_charger: bool = False
     battery_priority_soc: float = SOLAR_DEFAULT_BATTERY_PRIORITY_SOC
     min_current_a: int = MIN_CHARGE_RATE
     max_current_a: int = 32
@@ -124,6 +141,19 @@ class ZeekrSolarController:
             limit = power_status.get("limit_amps")
         return int(limit) if limit is not None else None
 
+    def _present_draw_a(self) -> float:
+        """What the car is actually pulling right now, in amps.
+
+        Prefer live telemetry over the configured limit: the limit is a cap,
+        and a car taking less than the cap would make the correction overshoot.
+        Falls back to the configured limit, then to zero when nothing is known.
+        """
+        current = (self.coordinator.data or {}).get("telemetry", {}).get("current_a")
+        if current is not None:
+            return float(current)
+        limit = self._current_limit_a()
+        return float(limit) if limit is not None else 0.0
+
     async def _tick(self) -> None:
         if not self.client or not self.client.is_connected:
             return
@@ -152,7 +182,22 @@ class ZeekrSolarController:
         self.status.available_surplus_w = surplus_w
         self.status.withheld_for_battery_priority = withheld_for_battery
 
-        target_a = int(surplus_w // SOLAR_ASSUMED_VOLTAGE)
+        surplus_a = surplus_w / SOLAR_ASSUMED_VOLTAGE
+        if withheld_for_battery:
+            # The home battery has first claim until it clears its threshold,
+            # so the car's entitlement is zero — not "leave it where it is".
+            # This has to be explicit: under the delta form below, a surplus of
+            # zero means "no change", which would have quietly let the car keep
+            # charging straight through the battery's priority window.
+            target_a = 0
+        elif self.settings.grid_excludes_charger:
+            # The sensor never sees the car, so the reading is already the
+            # whole figure available to it.
+            target_a = int(surplus_a)
+        else:
+            # Grid-tail sensor: the car's own draw is already netted off, so
+            # this is a correction to apply to the present draw, not a setpoint.
+            target_a = int(self._present_draw_a() + surplus_a)
         self.status.target_current_a = target_a
 
         # Surplus/target above are read-only and always published, so the
@@ -160,9 +205,15 @@ class ZeekrSolarController:
         # a car is ever plugged in. Everything below actuates the charger, so
         # it needs both the feature switched on and a car actually present.
         if not self.settings.enabled:
+            self._clear_pause_latch()
             return
         heartbeat_state = (self.coordinator.data or {}).get("heartbeat_state", {})
         if not heartbeat_state.get("car_connected"):
+            # Car unplugged (or the feature switched off): the loop is no
+            # longer responsible for this session. Without clearing here, a
+            # pause latched during the last session would try to "resume" a
+            # charge the loop never stopped.
+            self._clear_pause_latch()
             return
 
         now = time.monotonic()
@@ -170,6 +221,12 @@ class ZeekrSolarController:
             await self._handle_insufficient_surplus(now)
         else:
             await self._handle_sufficient_surplus(now, target_a)
+
+    def _clear_pause_latch(self) -> None:
+        self._paused_by_solar = False
+        self._insufficient_since = None
+        self._sufficient_since = None
+        self.status.paused_for_insufficient_solar = False
 
     async def _handle_insufficient_surplus(self, now: float) -> None:
         self._sufficient_since = None

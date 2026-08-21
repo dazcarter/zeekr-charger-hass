@@ -2,30 +2,32 @@
 
 from __future__ import annotations
 
-from typing import Any
-
 from homeassistant.components.number import (
     NumberEntity,
     NumberEntityDescription,
     NumberMode,
 )
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import PERCENTAGE, UnitOfElectricCurrent
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
-from .const import DEFAULT_MAX_CHARGE_RATE, DOMAIN, MIN_CHARGE_RATE
+from . import ZeekrConfigEntry
+from .const import (
+    DEFAULT_MAX_CHARGE_RATE,
+    MIN_CHARGE_RATE,
+    SOLAR_MAX_CURRENT_CEILING,
+)
 from .entity import ZeekrChargerEntity
 
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: ZeekrConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up Zeekr charger numbers."""
-    runtime = hass.data[DOMAIN][entry.entry_id]
+    runtime = entry.runtime_data
     coordinator = runtime.coordinator
     solar = runtime.solar_controller
     async_add_entities(
@@ -42,7 +44,7 @@ async def async_setup_entry(
                 ),
                 attr="min_current_a",
                 min_value=MIN_CHARGE_RATE,
-                max_value=DEFAULT_MAX_CHARGE_RATE,
+                max_value=SOLAR_MAX_CURRENT_CEILING,
             ),
             ZeekrSolarSettingNumber(
                 coordinator,
@@ -55,7 +57,11 @@ async def async_setup_entry(
                 ),
                 attr="max_current_a",
                 min_value=MIN_CHARGE_RATE,
-                max_value=DEFAULT_MAX_CHARGE_RATE,
+                # Not DEFAULT_MAX_CHARGE_RATE: setup seeds max_current_a from
+                # the charger's reported grid capacity, which is 50A on the
+                # test unit. A 32A ceiling made the entity unable to represent
+                # its own value.
+                max_value=SOLAR_MAX_CURRENT_CEILING,
             ),
             ZeekrSolarSettingNumber(
                 coordinator,

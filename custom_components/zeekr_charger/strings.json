@@ -1,0 +1,54 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Zeekr Charger",
+        "description": "Connect to a Zeekr BLE wallbox charger. The serial number is printed on the charger label (e.g. EC0000XX...). If BLE discovery by name fails, provide the charger's BLE MAC address.",
+        "data": {
+          "serial": "Serial number",
+          "device_address": "BLE MAC address (optional, e.g. AA:BB:CC:DD:EE:FF)"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Zeekr Charger needs attention",
+        "description": "The charger {serial} has stopped responding to authentication. This normally means its Bluetooth stack has locked up, which only a power cycle clears. Switch the charger off at the circuit breaker, wait ten seconds, switch it back on, then select Submit to retry."
+      }
+    },
+    "error": {
+      "serial_too_short": "The serial number must be at least 8 characters.",
+      "invalid_mac": "Invalid BLE MAC address. Use AA:BB:CC:DD:EE:FF, AA-BB-CC-DD-EE-FF or AABBCCDDEEFF.",
+      "cannot_connect": "Could not connect to the charger. Check the serial number, confirm the charger is powered on, and make sure a Bluetooth adapter or proxy is in range.",
+      "unknown": "Unexpected error while contacting the charger. Check the Home Assistant log for details."
+    },
+    "abort": {
+      "already_configured": "This charger is already configured.",
+      "reauth_successful": "Reconnected to the charger successfully."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Zeekr Charger Options",
+        "data": {
+          "device_address": "BLE MAC address",
+          "solar_grid_power_entity": "Grid power sensor (signed W) for solar-surplus charging",
+          "grid_power_inverted": "Grid power sign is inverted (positive = exporting)",
+          "solar_grid_excludes_charger": "Grid sensor does not measure the charger's own draw",
+          "solar_battery_soc_entity": "Home battery state-of-charge sensor (optional)",
+          "response_timeout": "BLE response timeout",
+          "reconnect_max_attempts": "Max reconnect attempts before slow retry",
+          "reconnect_initial_delay": "Initial reconnect delay",
+          "reconnect_max_delay": "Maximum reconnect delay",
+          "heartbeat_stale_threshold": "Silence window before forcing a reconnect"
+        },
+        "data_description": {
+          "solar_grid_power_entity": "Normally your whole-home grid import/export sensor. Negative should mean exporting unless you tick the inversion box below.",
+          "solar_grid_excludes_charger": "Tick only if the sensor above is wired so it never sees the charger's load (for example a CT on the inverter rather than the grid tail). Leave unticked for a normal whole-home grid sensor, or the loop will only ever use half your surplus."
+        }
+      }
+    },
+    "error": {
+      "invalid_mac": "Invalid BLE MAC address. Use AA:BB:CC:DD:EE:FF, AA-BB-CC-DD-EE-FF or AABBCCDDEEFF."
+    }
+  }
+}

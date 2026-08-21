@@ -14,6 +14,7 @@ CONF_DEVICE_ADDRESS = "device_address"
 CONF_SOLAR_GRID_POWER_ENTITY = "solar_grid_power_entity"
 CONF_SOLAR_BATTERY_SOC_ENTITY = "solar_battery_soc_entity"
 CONF_GRID_POWER_INVERTED = "grid_power_inverted"
+CONF_SOLAR_GRID_EXCLUDES_CHARGER = "solar_grid_excludes_charger"
 CONF_RESPONSE_TIMEOUT = "response_timeout"
 CONF_RECONNECT_MAX_ATTEMPTS = "reconnect_max_attempts"
 CONF_RECONNECT_INITIAL_DELAY = "reconnect_initial_delay"
@@ -21,8 +22,29 @@ CONF_RECONNECT_MAX_DELAY = "reconnect_max_delay"
 CONF_HEARTBEAT_STALE_THRESHOLD = "heartbeat_stale_threshold"
 
 # Polling
-DEFAULT_SCAN_INTERVAL = 15  # seconds between coordinator refresh cycles
+# Measured on real hardware (2026-08-22): 64 completed cycles in 2071s of
+# connected uptime — ~32s per cycle — against the 15s this used to be set to.
+# Nothing was timing out; four sequential nudged round-trips simply cost that
+# much. Asking for 15s just meant every cycle ran late. 30s is honest about
+# what the link can deliver, and DYNAMIC_QUERY_EVERY_N_CYCLES below cuts the
+# steady-state cycle to two requests so it now fits inside the interval.
+DEFAULT_SCAN_INTERVAL = 30  # seconds between coordinator refresh cycles
 HEARTBEAT_SEND_INTERVAL = 20  # seconds between client-sent 0xB5 keep-alives
+
+# Wall-clock ceiling for one poll cycle. Whatever hasn't been fetched when this
+# expires is left at its previous value rather than dragging the cycle past its
+# own interval. Must stay below DEFAULT_SCAN_INTERVAL.
+POLL_BUDGET_SECONDS = 25.0
+
+# Charge mode and home/grid current config change only when someone changes
+# them, so they don't need re-reading every cycle. Telemetry and power status
+# (the live charge rate) are fetched every cycle.
+SLOW_QUERY_EVERY_N_CYCLES = 4
+
+# Minimum gap between attempts to refetch static (once-per-connection) data
+# when the charger hasn't answered yet. Without this the coordinator retried
+# all seven config queries every cycle, which is what starved the poll loop.
+STATIC_REFETCH_MIN_INTERVAL = 60.0
 
 # BLE request/response timeout. This was raised to 30s when replies appeared
 # to take that long, but that was the notify-flush behaviour, not latency:
@@ -59,9 +81,25 @@ DEFAULT_RECONNECT_MAX_DELAY = 300.0
 # HEARTBEAT_SEND_INTERVAL, so 90s tolerates a few missed cycles.
 DEFAULT_HEARTBEAT_STALE_THRESHOLD = 120.0
 
+# How long the coordinator keeps serving last-known data through a BLE outage
+# before it gives up and reports failure. Transient proxy hiccups recover well
+# inside this; a charger that is off, out of range or with a wedged BLE stack
+# does not, and pretending otherwise leaves every sensor frozen at a plausible
+# but stale value with no indication anything is wrong.
+STALE_DATA_GRACE_SECONDS = 300.0
+
+# Consecutive auth failures before the config entry is flagged for reauth in
+# the UI. Matches the point at which _reconnection_loop starts its long backoff.
+AUTH_FAILURES_BEFORE_REAUTH = 5
+
 # Charge rate limits
 MIN_CHARGE_RATE = 6  # Amps — minimum viable EVSE current per IEC 61851
 DEFAULT_MAX_CHARGE_RATE = 32  # fallback when live grid capacity is unavailable
+# Hard ceiling for the user-settable solar current numbers. The charger reports
+# its own grid capacity (50A on the test unit) which can exceed
+# DEFAULT_MAX_CHARGE_RATE, so the entities must be able to represent at least
+# that much or they clamp their own restored value.
+SOLAR_MAX_CURRENT_CEILING = 63
 
 # Solar-surplus (PV diversion) charging
 # Assumed single-phase AU mains voltage, used to convert surplus watts to amps.

@@ -9,13 +9,11 @@ from homeassistant.components.binary_sensor import (
     BinarySensorEntity,
     BinarySensorEntityDescription,
 )
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import DOMAIN
-from .coordinator import ZeekrChargerCoordinator
+from . import ZeekrConfigEntry
 from .entity import ZeekrChargerEntity
 
 BINARY_SENSORS: tuple[BinarySensorEntityDescription, ...] = (
@@ -43,11 +41,11 @@ BINARY_SENSORS: tuple[BinarySensorEntityDescription, ...] = (
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: ZeekrConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up Zeekr charger binary sensors."""
-    coordinator: ZeekrChargerCoordinator = hass.data[DOMAIN][entry.entry_id].coordinator
+    coordinator = entry.runtime_data.coordinator
     async_add_entities(
         ZeekrBinarySensor(coordinator, description) for description in BINARY_SENSORS
     )

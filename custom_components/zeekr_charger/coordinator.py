@@ -1,27 +1,53 @@
 """Data update coordinator for the Zeekr charger integration.
 
 Static data (basic/employ/protection/WiFi/BLE info) is fetched once per
-connection and cached; dynamic data (power status, current config, charge
-mode, heartbeat state) refreshes every cycle. A transient BLE disconnect
-never raises UpdateFailed — we return last-known data and let the client's
-own reconnection logic recover, so entities don't flicker unavailable on
-every proxy hiccup.
+connection and cached. Telemetry and power status refresh every cycle; charge
+mode and home/grid current config are slow-changing and refresh every Nth.
+
+A transient BLE disconnect does not raise UpdateFailed — we return last-known
+data and let the client's own reconnection logic recover, so entities don't
+flicker unavailable on every proxy hiccup. That patience is bounded by
+STALE_DATA_GRACE_SECONDS: past it the coordinator does fail, because a charger
+that is off or wedged must not keep presenting a frozen set of plausible
+readings as though everything were fine.
 """
 
 from __future__ import annotations
 
 import logging
+import time
 from datetime import timedelta
 from typing import Any
 
+from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
+from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .ble_client import ZeekrBleClient
-from .const import DEFAULT_SCAN_INTERVAL, DOMAIN
+from .const import (
+    AUTH_FAILURES_BEFORE_REAUTH,
+    DEFAULT_SCAN_INTERVAL,
+    DOMAIN,
+    POLL_BUDGET_SECONDS,
+    SLOW_QUERY_EVERY_N_CYCLES,
+    STALE_DATA_GRACE_SECONDS,
+    STATIC_REFETCH_MIN_INTERVAL,
+)
 from .protocol import charge_mode_name
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _is_real_config(value: Any) -> bool:
+    """True when a config query returned parsed fields, not just a hex dump.
+
+    parse_config_json falls back to {"raw_hex": ...} when it cannot find JSON
+    in the response. That is truthy but carries nothing usable, so it must not
+    count as "static data fetched".
+    """
+    return bool(value) and set(value) != {"raw_hex"}
+
 
 _EMPTY_DATA: dict[str, Any] = {
     "connected": False,
@@ -49,42 +75,92 @@ class ZeekrChargerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self,
         hass: HomeAssistant,
         client: ZeekrBleClient,
+        config_entry: ConfigEntry | None = None,
         update_interval: timedelta = timedelta(seconds=DEFAULT_SCAN_INTERVAL),
     ) -> None:
         super().__init__(
             hass,
             _LOGGER,
             name=DOMAIN,
+            config_entry=config_entry,
             update_interval=update_interval,
         )
         self.client = client
+        self.solar_controller: Any = None
         self._static_data_fetched = False
         self._last_connection_state = False
+        self._last_static_attempt: float = 0.0
+        self._cycle = 0
+        # Wall-clock time of the last poll that actually reached the charger.
+        # Drives the stale-data grace window (see _async_update_data).
+        self._last_good_poll: float = time.monotonic()
 
     async def force_refresh_static_data(self) -> None:
         """Re-fetch all once-per-connection data on the next refresh."""
         self._static_data_fetched = False
+        self._last_static_attempt = 0.0
         await self.async_request_refresh()
 
     async def _async_update_data(self) -> dict[str, Any]:
         if not self.client.is_connected:
-            # Reconnection is the client's job; keep serving last-known data.
-            return self.data or dict(_EMPTY_DATA)
+            # Reconnection is the client's job; keep serving last-known data
+            # for a while so entities don't flicker on every proxy hiccup.
+            return self._serve_last_known("charger not connected")
 
         try:
-            return await self._poll()
+            data = await self._poll()
         except Exception as exc:  # noqa: BLE001
             # Transient BLE errors mid-poll: same policy as disconnects.
-            _LOGGER.warning("Poll cycle failed, serving last-known data: %s", exc)
-            return self.data or dict(_EMPTY_DATA)
+            return self._serve_last_known(f"poll cycle failed: {exc}")
+
+        self._last_good_poll = time.monotonic()
+        return data
+
+    def _serve_last_known(self, reason: str) -> dict[str, Any]:
+        """Return cached data during a BLE outage, until patience runs out.
+
+        The grace window exists because this charger drops its link routinely
+        and recovers on its own; failing on the first missed cycle would make
+        every entity flicker. But the window has to end. Serving stale data
+        forever meant a charger that was powered off, out of range, or with a
+        wedged BLE stack looked perfectly healthy — every sensor holding a
+        plausible last value with nothing anywhere saying otherwise.
+        """
+        if self.client.consecutive_auth_failures >= AUTH_FAILURES_BEFORE_REAUTH:
+            # Not a connectivity problem — the charger is refusing to
+            # authenticate. Surface it as a repair the user can act on.
+            raise ConfigEntryAuthFailed(
+                "Charger is not responding to authentication; power cycle it "
+                "to recover its BLE stack"
+            )
+
+        stale_for = time.monotonic() - self._last_good_poll
+        if stale_for > STALE_DATA_GRACE_SECONDS:
+            raise UpdateFailed(
+                f"No successful poll for {stale_for:.0f}s ({reason})"
+            )
+
+        _LOGGER.debug("Serving last-known data (%.0fs stale): %s", stale_for, reason)
+        return self.data or dict(_EMPTY_DATA)
+
+    @property
+    def seconds_since_good_poll(self) -> float:
+        """How long since a poll actually reached the charger."""
+        return time.monotonic() - self._last_good_poll
 
     async def _poll(self) -> dict[str, Any]:
         prev = self.data or {}
+        self._cycle += 1
+        deadline = time.monotonic() + POLL_BUDGET_SECONDS
+
+        def budget_left() -> bool:
+            return time.monotonic() < deadline
 
         # Refetch static data after every (re)connection.
         connected = self.client.is_connected
         if connected and not self._last_connection_state:
             self._static_data_fetched = False
+            self._last_static_attempt = 0.0
         self._last_connection_state = connected
 
         static_keys = (
@@ -95,27 +171,49 @@ class ZeekrChargerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "wifi_status",
             "ble_info",
         )
-        if not self._static_data_fetched:
-            fetched = await self._fetch_static_data()
+        static = {key: prev.get(key, {}) for key in static_keys}
+        # Seven config queries at a full response timeout each is far more than
+        # one cycle's budget, so a charger that isn't answering them must not be
+        # re-asked every cycle — that alone used to starve the poll loop.
+        if not self._static_data_fetched and (
+            time.monotonic() - self._last_static_attempt >= STATIC_REFETCH_MIN_INTERVAL
+        ):
+            self._last_static_attempt = time.monotonic()
+            fetched = await self._fetch_static_data(deadline)
             # Never let a failed refetch wipe data we already have. The
             # charger answers these queries reliably only on the first
             # session after a reconnect, so an empty result means "ask again
             # later", not "this charger has no model number".
             static = {key: (fetched.get(key) or prev.get(key) or {}) for key in static_keys}
-            # Only stop refetching once the charger actually told us
-            # something; otherwise retry next cycle (bounded by the client's
-            # unsupported-opcode retirement, so this can't spin forever).
-            self._static_data_fetched = bool(static.get("basic_info"))
-        else:
-            static = {key: prev.get(key, {}) for key in static_keys}
+            # Only stop refetching once the charger told us something real.
+            # parse_config_json returns {"raw_hex": ...} when it can't find any
+            # JSON — truthy, but it contains no model number, so treating it as
+            # success left device_info permanently stuck on its fallbacks.
+            self._static_data_fetched = _is_real_config(static.get("basic_info"))
 
-        # Dynamic data, every cycle. Telemetry first: it carries charger
-        # state, car-connected and the live session figures, and the charger
-        # almost never volunteers a heartbeat on its own.
+        # Telemetry first, every cycle: it carries charger state, car-connected
+        # and the live session figures, and the charger almost never volunteers
+        # a heartbeat on its own.
         await self.client.request_telemetry()
-        current_config = await self.client.query_home_current_config()
-        power_status = await self.client.query_power_status()
-        charge_mode = await self.client.query_charge_mode()
+
+        # Power status carries the live charge rate, so it is also every cycle.
+        power_status = (
+            await self.client.query_power_status() if budget_left() else None
+        )
+
+        # Charge mode and home/grid current config only change when somebody
+        # changes them. Reading them every cycle was most of the reason a cycle
+        # took ~32s against a 15s interval; every Nth cycle is ample.
+        slow_due = self._cycle % SLOW_QUERY_EVERY_N_CYCLES == 1
+        current_config = None
+        charge_mode = None
+        if slow_due and budget_left():
+            current_config = await self.client.query_home_current_config()
+        if slow_due and budget_left():
+            charge_mode = await self.client.query_charge_mode()
+        if not budget_left():
+            _LOGGER.debug("Poll budget (%.0fs) exhausted; deferring remaining queries",
+                          POLL_BUDGET_SECONDS)
 
         heartbeat_state = self.client.get_heartbeat_state()
         heartbeat_stats = self.client.get_heartbeat_stats()
@@ -172,7 +270,7 @@ class ZeekrChargerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "connected": self.client.is_connected,
         }
 
-    async def _fetch_static_data(self) -> dict[str, Any]:
+    async def _fetch_static_data(self, deadline: float | None = None) -> dict[str, Any]:
         """Fetch all once-per-connection data, tolerating individual failures."""
         static: dict[str, Any] = {}
         for key, query in (
@@ -183,6 +281,9 @@ class ZeekrChargerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             ("ble_info", self.client.query_ble_info),
             ("wifi_status", self.client.query_wifi_status),
         ):
+            if deadline is not None and time.monotonic() >= deadline:
+                _LOGGER.debug("Static fetch out of budget before %s", key)
+                break
             try:
                 static[key] = await query() or {}
             except Exception as exc:  # noqa: BLE001
@@ -190,6 +291,8 @@ class ZeekrChargerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 static[key] = {}
 
         # Network status merges into wifi_status (error codes surface there).
+        if deadline is not None and time.monotonic() >= deadline:
+            return static
         try:
             network_status = await self.client.query_network_status()
             if network_status:
@@ -209,5 +312,7 @@ class ZeekrChargerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         success = await self.client.force_reconnect()
         if success:
             self._static_data_fetched = False
+            self._last_static_attempt = 0.0
+            self._last_good_poll = time.monotonic()
             await self.async_request_refresh()
         return success

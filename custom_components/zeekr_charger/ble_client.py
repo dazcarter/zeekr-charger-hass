@@ -18,13 +18,14 @@ import asyncio
 import logging
 import re
 import time
+from contextlib import suppress
 from typing import Any, Optional
 
-from bleak import BleakClient, BleakScanner
+from bleak import BleakClient
 from bleak.backends.device import BLEDevice
 from bleak_retry_connector import establish_connection
 from homeassistant.components import bluetooth
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 
 from . import protocol
 from .const import (
@@ -58,8 +59,10 @@ _MAC_RE = re.compile(r"^([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})$|^[0-9A-Fa-f]{12
 # Payload for the keep-alive/nudge write. This is only used to poke the
 # charger into flushing a queued reply, so the body is irrelevant and an
 # empty one is cheapest. (0xB5 is really GET_CHARGER_STATE, not a heartbeat —
-# see TELEMETRY_PAYLOAD_VARIANTS and protocol.md Appendix B.)
-HEARTBEAT_PAYLOAD_VARIANTS: tuple[bytes, ...] = (b"",)
+# see TELEMETRY_PAYLOAD_VARIANTS and protocol.md Appendix B, which resolved
+# the old "§2.6 heartbeat mystery"; the payload-rotation experiment that used
+# to live here concluded with the empty body and has been removed.)
+HEARTBEAT_PAYLOAD: bytes = b""
 
 # Payloads to try when requesting charger state (0xB5). The vendor app sends
 # the gun byte "00" (queryStatus -> cmd B5, body "00"), so that is tried
@@ -76,10 +79,29 @@ UNSUPPORTED_TIMEOUT_THRESHOLD = 3
 # State changes (a car being plugged in) can make an opcode start answering.
 UNSUPPORTED_RETRY_INTERVAL = 600.0
 
+# An opcode that HAS answered before is supported by definition, so it is never
+# retired. But this charger does drop replies under load, and re-asking a
+# currently-sulking opcode costs a full response timeout every cycle. Skip it
+# for this long after a timeout instead — long enough to stop it dominating the
+# poll budget, short enough that recovery is quick.
+PROVEN_OPCODE_TIMEOUT_BACKOFF = 120.0
+
 
 def is_valid_mac_address(address: str) -> bool:
     """Check whether the string looks like a BLE MAC address."""
     return bool(_MAC_RE.match(address))
+
+
+def _redact_frame(frame: bytes) -> str:
+    """Hex for the debug log, with the WiFi credential body masked.
+
+    A 0xE4 response carries the network SSID and password in clear bytes. The
+    debug log is precisely the file a user attaches to a bug report, so that
+    body is replaced with its length rather than its content.
+    """
+    if len(frame) > 16 and frame[1] == OPC.QUERY_WIFI_STATUS:
+        return f"{frame[:16].hex().upper()}<{len(frame) - 16} bytes redacted>"
+    return frame.hex().upper()
 
 
 class ZeekrBleClient:
@@ -148,12 +170,15 @@ class ZeekrBleClient:
         self._charging_session_start: Optional[float] = None
         self._session_energy_offset_kwh: Optional[float] = None
 
-        # Heartbeat-payload experiment state
-        self._heartbeat_variant_index = 0
-        self._heartbeat_variant_locked = False
+        # Telemetry-payload experiment state (see TELEMETRY_PAYLOAD_VARIANTS)
         self._telemetry_variant_index = 0
         self._telemetry_variant_locked = False
         self._heartbeat_task: Optional[asyncio.Task] = None
+
+        # Opcodes temporarily rested after a timeout, keyed by opcode -> the
+        # time they may be tried again. Applies to proven-supported opcodes
+        # only; permanently unsupported ones use _unsupported_opcodes above.
+        self._opcode_backoff_until: dict[int, float] = {}
 
         # RX diagnostics: opcode -> count of received frames, always on.
         self._rx_opcode_counts: dict[int, int] = {}
@@ -163,6 +188,11 @@ class ZeekrBleClient:
         self._should_reconnect = True
         self._reconnect_task: Optional[asyncio.Task] = None
         self._connection_monitor_task: Optional[asyncio.Task] = None
+        # Serializes teardown+establish. Without it a user-pressed Force
+        # Reconnect could run concurrently with the backoff loop, producing two
+        # simultaneous connections to a charger that has exactly one BLE slot
+        # and leaking whichever client lost the race to self._client.
+        self._session_lock = asyncio.Lock()
         self._reconnect_attempts = 0
         self._consecutive_auth_failures = 0
         self._max_reconnect_attempts = DEFAULT_RECONNECT_MAX_ATTEMPTS
@@ -190,7 +220,7 @@ class ZeekrBleClient:
             self._max_reconnect_delay = max_delay
         if stale_threshold is not None:
             self._heartbeat_stale_threshold = stale_threshold
-        _LOGGER.info(
+        _LOGGER.debug(
             "Reconnection config: max_attempts=%d initial_delay=%.1fs "
             "max_delay=%.1fs stale_threshold=%.1fs",
             self._max_reconnect_attempts,
@@ -207,15 +237,18 @@ class ZeekrBleClient:
             return self.address.upper()
 
         _LOGGER.info("Discovering Zeekr charger by name: %s", self.address)
-        discovered = bluetooth.async_discovered_service_info(self.hass)
+        # connectable=True: an advertisement seen by a passive-only source is
+        # no use to us, and matching one just produces a connect failure later.
+        discovered = bluetooth.async_discovered_service_info(self.hass, connectable=True)
+        wanted = {self.address.upper(), self.serial.upper()}
         for info in discovered:
-            name = info.name or ""
-            if (
-                name in (self.address, self.serial)
-                or self.address.lower() in name.lower()
-                or self.serial.lower() in name.lower()
-            ):
-                _LOGGER.info("Found Zeekr charger: %s (%s)", name, info.address)
+            name = (info.name or "").upper()
+            # Exact match, or the advertised name starts with the serial —
+            # these chargers advertise their serial as the local name. A bare
+            # substring test matched unrelated devices whose name merely
+            # contained the serial fragment.
+            if name in wanted or any(name.startswith(w) for w in wanted if w):
+                _LOGGER.info("Found Zeekr charger: %s (%s)", info.name, info.address)
                 return info.address
 
         _LOGGER.error(
@@ -226,32 +259,33 @@ class ZeekrBleClient:
         )
         return None
 
-    async def _resolve_ble_device(self, device_address: str) -> Optional[BLEDevice]:
+    def _resolve_ble_device(self, device_address: str) -> Optional[BLEDevice]:
         """Resolve a real BLEDevice for the address before connecting.
 
         bleak_retry_connector.establish_connection() reads device.details on
         Linux — handing it a bare address string raises AttributeError and
-        kills the connection attempt. Prefer HA's own Bluetooth cache, fall
-        back to an active scan.
+        kills the connection attempt (upstream issue #5).
+
+        Only HA's own Bluetooth manager is consulted. A direct BleakScanner
+        scan used to be the fallback, but in a Home Assistant context that is
+        wrong: HA owns the adapter, an independent scan contends with it, and
+        it cannot see devices reachable only through an ESPHome Bluetooth
+        proxy — which is the normal deployment for a charger in a garage.
         """
         try:
-            candidate = bluetooth.async_ble_device_from_address(self.hass, device_address)
+            candidate = bluetooth.async_ble_device_from_address(
+                self.hass, device_address, connectable=True
+            )
         except Exception as exc:  # noqa: BLE001
-            _LOGGER.debug("HA BLE cache lookup failed for %s: %s", device_address, exc)
-            candidate = None
+            _LOGGER.debug("HA BLE lookup failed for %s: %s", device_address, exc)
+            return None
 
         if isinstance(candidate, BLEDevice):
             return candidate
         device_attr = getattr(candidate, "device", None)
         if isinstance(device_attr, BLEDevice):
             return device_attr
-
-        _LOGGER.debug("HA BLE cache miss for %s; active BleakScanner lookup", device_address)
-        try:
-            return await BleakScanner.find_device_by_address(device_address, timeout=10.0)
-        except Exception as exc:  # noqa: BLE001
-            _LOGGER.debug("Active scan lookup failed for %s: %s", device_address, exc)
-            return None
+        return None
 
     async def async_connect(self) -> bool:
         """Discover, connect, authenticate, and start the session tasks."""
@@ -262,14 +296,29 @@ class ZeekrBleClient:
         return True
 
     async def _establish_session(self) -> bool:
-        """One full connect + auth cycle. Shared by connect and reconnect."""
+        """One full connect + auth cycle, serialized against every other one.
+
+        Every caller (initial connect, the backoff loop, the Force Reconnect
+        button) goes through this lock, so two connection attempts can never
+        overlap and orphan a live BleakClient in self._client.
+        """
+        async with self._session_lock:
+            return await self._establish_session_locked()
+
+    async def _establish_session_locked(self) -> bool:
+        # Enforce the invariant in one place: self._client is the only live
+        # client there is. Every caller routes through here, so tearing down
+        # first means a second connect can never orphan the first — the lock
+        # alone only stopped them overlapping, not superseding each other.
+        if self._client is not None:
+            await self._teardown_client()
         try:
             device_address = self._discovered_address or await self._discover_device()
             if not device_address:
                 return False
             self._discovered_address = device_address
 
-            ble_device = await self._resolve_ble_device(device_address)
+            ble_device = self._resolve_ble_device(device_address)
             if ble_device is None:
                 _LOGGER.error(
                     "Charger %s discovered but no usable BLEDevice object is "
@@ -283,6 +332,8 @@ class ZeekrBleClient:
                 BleakClient,
                 ble_device,
                 f"zeekr_charger_{self.serial}",
+                disconnected_callback=self._on_disconnected,
+                ble_device_callback=lambda: self._resolve_ble_device(device_address),
                 max_attempts=3,
             )
             if not client or not client.is_connected:
@@ -328,33 +379,70 @@ class ZeekrBleClient:
             _LOGGER.error("Connection failed: %s (%s)", exc, type(exc).__name__, exc_info=True)
             return False
 
+    @callback
+    def _on_disconnected(self, client: BleakClient) -> None:
+        """bleak's own disconnect notification — react immediately.
+
+        Without this, a dropped link was only noticed when the 10s connection
+        monitor next looked, and later still if a request was mid-flight
+        burning its timeout.
+        """
+        if client is not self._client:
+            return  # a stale client from a previous session
+        if not self._connected:
+            return  # our own teardown, already handled
+        _LOGGER.info("Charger disconnected (bleak callback)")
+        self._connected = False
+        if self._should_reconnect:
+            self._trigger_reconnection()
+
     async def _teardown_client(self) -> None:
-        if self._client:
-            try:
-                if self._client.is_connected:
-                    await self._client.disconnect()
-            except Exception as exc:  # noqa: BLE001
-                _LOGGER.debug("Error during BLE disconnect: %s", exc)
-        self._client = None
+        client, self._client = self._client, None
         self._connected = False
         self._token = None
-        self._stop_heartbeat_task()
+        if client:
+            try:
+                if client.is_connected:
+                    await client.disconnect()
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.debug("Error during BLE disconnect: %s", exc)
+        await self._stop_heartbeat_task()
+        self._reset_session_state()
+
+    def _reset_session_state(self) -> None:
+        """Drop everything that belongs to the session just ended.
+
+        None of this survives a disconnect meaningfully: a half-received frame
+        would corrupt the next session's first frame, a cached late reply would
+        be served as though it were current data from the new session, and a
+        pending future would be resolved by an unrelated frame.
+        """
+        self._reassembler.reset()
+        self._late_responses.clear()
+        for future in self._pending_responses.values():
+            if not future.done():
+                future.cancel()
+        self._pending_responses.clear()
+        self._request_in_flight_since = None
+        self._opcode_backoff_until.clear()
 
     async def async_disconnect(self) -> None:
         """Disconnect and stop all session tasks permanently."""
         _LOGGER.info("Disconnecting from charger")
         self._should_reconnect = False
-        for task in (self._reconnect_task, self._connection_monitor_task):
-            if task and not task.done():
-                task.cancel()
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
-        self._reconnect_task = None
-        self._connection_monitor_task = None
+        await self._cancel_task("_reconnect_task")
+        await self._cancel_task("_connection_monitor_task")
         await self._teardown_client()
         self._reconnect_attempts = 0
+
+    async def _cancel_task(self, attr: str) -> None:
+        """Cancel and await one of the long-lived background tasks."""
+        task = getattr(self, attr, None)
+        setattr(self, attr, None)
+        if task and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
 
     # ============== Connection monitor / reconnection ==============
 
@@ -464,8 +552,9 @@ class ZeekrBleClient:
                 if not self._should_reconnect:
                     return
 
-                await self._teardown_client()
-                if await self._establish_session():
+                async with self._session_lock:
+                    established = await self._establish_session_locked()
+                if established:
                     _LOGGER.info(
                         "Reconnected after %d attempt(s)", self._reconnect_attempts
                     )
@@ -479,6 +568,10 @@ class ZeekrBleClient:
     async def force_reconnect(self) -> bool:
         """User-triggered immediate reconnect, bypassing the backoff curve."""
         _LOGGER.info("Force reconnect requested")
+        # Stop the backoff loop first. It runs its own teardown+establish, and
+        # letting it race this one produced two concurrent connections to a
+        # charger with a single BLE slot.
+        await self._cancel_task("_reconnect_task")
         self._reconnect_attempts = 0
         self._consecutive_auth_failures = 0
         # A manual reconnect is the explicit "try everything again" signal, so
@@ -486,16 +579,20 @@ class ZeekrBleClient:
         self._unsupported_opcodes.clear()
         self._opcode_timeout_counts.clear()
         self._unsupported_since.clear()
-        await self._teardown_client()
-        return await self._establish_session()
+        self._opcode_backoff_until.clear()
+        async with self._session_lock:
+            return await self._establish_session_locked()
 
     # ============== RX path ==============
 
     def _notification_handler(self, sender: Any, data: bytearray) -> None:
         chunk = bytes(data)
-        _LOGGER.debug("RX chunk sender=%s: %s", sender, chunk.hex().upper())
+        debug = _LOGGER.isEnabledFor(logging.DEBUG)
+        if debug:
+            _LOGGER.debug("RX chunk sender=%s: %s", sender, chunk.hex().upper())
         for frame in self._reassembler.feed(sender, chunk):
-            _LOGGER.debug("RX frame: %s", frame.hex().upper())
+            if debug:
+                _LOGGER.debug("RX frame: %s", _redact_frame(frame))
             self._process_frame(frame)
 
     def _process_frame(self, frame_data: bytes) -> None:
@@ -549,7 +646,10 @@ class ZeekrBleClient:
                 self._late_responses[pf.opcode] = (time.time(), pf.payload, pf.tail)
                 self._opcode_timeout_counts.pop(pf.opcode, None)
                 self._unsupported_opcodes.discard(pf.opcode)
-                _LOGGER.info(
+                self._opcode_backoff_until.pop(pf.opcode, None)
+                # DEBUG, not INFO: with this charger a reply arriving after its
+                # request gave up is the common case, not an event.
+                _LOGGER.debug(
                     "RX late/unsolicited opcode 0x%02X (cached for next request): "
                     "status=0x%02X payload=%s tail=%s",
                     pf.opcode,
@@ -571,15 +671,11 @@ class ZeekrBleClient:
 
         self._heartbeat_count += 1
         if self._heartbeat_count == 1:
-            _LOGGER.warning(
-                "FIRST 0xB5 HEARTBEAT RESPONSE EVER RECEIVED (payload=%s, tail=%s, "
-                "active send variant=%s) — the §2.6 mystery may be cracked; "
-                "locking heartbeat payload variant",
+            _LOGGER.debug(
+                "First 0xB5 state response of this session (payload=%s, tail=%s)",
                 pf.payload.hex(),
                 pf.tail.hex() if pf.tail else "-",
-                HEARTBEAT_PAYLOAD_VARIANTS[self._heartbeat_variant_index].hex() or "empty",
             )
-            self._heartbeat_variant_locked = True
 
         state = protocol.parse_heartbeat_state(pf.payload)
         self._last_heartbeat_state = state
@@ -664,6 +760,15 @@ class ZeekrBleClient:
                 )
                 return (payload_out, tail_out)
 
+        # A proven-supported opcode that just timed out is rested briefly rather
+        # than retried every cycle at full timeout cost.
+        backoff_until = self._opcode_backoff_until.get(opcode)
+        if backoff_until is not None:
+            if time.monotonic() < backoff_until:
+                _LOGGER.debug("Skipping opcode 0x%02X — resting after timeout", opcode)
+                return None
+            del self._opcode_backoff_until[opcode]
+
         if opcode in self._unsupported_opcodes:
             retired_at = self._unsupported_since.get(opcode, 0.0)
             if time.time() - retired_at < UNSUPPORTED_RETRY_INTERVAL:
@@ -694,6 +799,7 @@ class ZeekrBleClient:
                 self._request_in_flight_since = None
 
             self._opcode_timeout_counts.pop(opcode, None)
+            self._opcode_backoff_until.pop(opcode, None)
             return result
 
     async def _await_response_with_nudge(
@@ -729,15 +835,23 @@ class ZeekrBleClient:
             except asyncio.TimeoutError:
                 if time.monotonic() >= deadline:
                     raise
+                token = self._token
+                if not token:
+                    # A teardown landed between the request going out and this
+                    # nudge. There is nothing left to flush the reply into, and
+                    # building a frame with a None token would raise TypeError
+                    # out of the poll cycle. Give up as a plain timeout.
+                    _LOGGER.debug("Session lost while awaiting reply; abandoning wait")
+                    raise asyncio.TimeoutError from None
                 nudges += 1
                 _LOGGER.debug("Nudging charger to flush pending reply (#%d)", nudges)
-                await self._send_frame(protocol.cmd_heartbeat(self._token))
+                await self._send_frame(protocol.cmd_heartbeat(token, HEARTBEAT_PAYLOAD))
 
     def _note_opcode_timeout(self, opcode: int, timeout: float) -> None:
         """Count a timeout and retire the opcode once it looks unsupported."""
         count = self._opcode_timeout_counts.get(opcode, 0) + 1
         self._opcode_timeout_counts[opcode] = count
-        _LOGGER.warning(
+        _LOGGER.debug(
             "Timeout (%.0fs) waiting for opcode 0x%02X response (%d consecutive)",
             timeout,
             opcode,
@@ -745,7 +859,17 @@ class ZeekrBleClient:
         )
         if opcode in self._opcodes_ever_answered:
             # Proven supported — this is a dropped reply, not an unsupported
-            # command. Keep asking.
+            # command, so it is never retired. But re-asking it every cycle
+            # costs a full timeout each time and was enough on its own to push
+            # the poll cycle past its interval. Rest it briefly instead.
+            self._opcode_backoff_until[opcode] = (
+                time.monotonic() + PROVEN_OPCODE_TIMEOUT_BACKOFF
+            )
+            _LOGGER.debug(
+                "Resting proven opcode 0x%02X for %.0fs after timeout",
+                opcode,
+                PROVEN_OPCODE_TIMEOUT_BACKOFF,
+            )
             return
         if count >= UNSUPPORTED_TIMEOUT_THRESHOLD:
             self._unsupported_opcodes.add(opcode)
@@ -814,10 +938,14 @@ class ZeekrBleClient:
             return
         self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
 
-    def _stop_heartbeat_task(self) -> None:
-        if self._heartbeat_task and not self._heartbeat_task.done():
-            self._heartbeat_task.cancel()
-        self._heartbeat_task = None
+    async def _stop_heartbeat_task(self) -> None:
+        task, self._heartbeat_task = self._heartbeat_task, None
+        if task and not task.done():
+            task.cancel()
+            # Await the cancellation, or the task can still be inside a write
+            # when the next session is established.
+            with suppress(asyncio.CancelledError):
+                await task
 
     async def _heartbeat_loop(self) -> None:
         while True:
@@ -831,25 +959,13 @@ class ZeekrBleClient:
                 _LOGGER.debug("Heartbeat send failed: %s", exc)
 
     async def send_heartbeat(self) -> None:
-        """Send a 0xB5 keep-alive (fire-and-forget).
-
-        Payload-variant experiment: rotate through the documented shapes until
-        the charger ever answers, then lock (see HEARTBEAT_PAYLOAD_VARIANTS).
-        """
-        if not self._token:
+        """Send a 0xB5 keep-alive (fire-and-forget)."""
+        token = self._token
+        if not token:
             return
-        variant = HEARTBEAT_PAYLOAD_VARIANTS[self._heartbeat_variant_index]
         async with self._request_lock:
-            await self._send_frame(protocol.cmd_heartbeat(self._token, variant))
-        _LOGGER.debug(
-            "Heartbeat sent (variant=%s%s)",
-            variant.hex() or "empty",
-            ", locked" if self._heartbeat_variant_locked else "",
-        )
-        if not self._heartbeat_variant_locked:
-            self._heartbeat_variant_index = (self._heartbeat_variant_index + 1) % len(
-                HEARTBEAT_PAYLOAD_VARIANTS
-            )
+            await self._send_frame(protocol.cmd_heartbeat(token, HEARTBEAT_PAYLOAD))
+        _LOGGER.debug("Heartbeat sent")
 
     # ============== Commands ==============
 
@@ -857,7 +973,10 @@ class ZeekrBleClient:
         """0xB0 time sync using the host's local timezone offset."""
         if not self._token:
             return False
-        tz_minutes = -time.timezone // 60
+        # tm_gmtoff is the *actual* offset in effect right now. time.timezone is
+        # the standard-time offset, which is an hour wrong for half the year in
+        # any DST-observing locale.
+        tz_minutes = time.localtime().tm_gmtoff // 60
         async with self._request_lock:
             future: asyncio.Future = asyncio.get_running_loop().create_future()
             self._pending_responses[OPC.SYNC_TIME] = future
@@ -945,7 +1064,7 @@ class ZeekrBleClient:
         )
         if result is not None:
             if not self._telemetry_variant_locked:
-                _LOGGER.warning(
+                _LOGGER.info(
                     "Telemetry request answered with payload %s — locking onto it",
                     variant.hex() or "empty",
                 )
@@ -1071,11 +1190,12 @@ class ZeekrBleClient:
             "charging_session_duration": (
                 now - self._charging_session_start if self._charging_session_start else 0
             ),
-            "heartbeat_send_variant": (
-                HEARTBEAT_PAYLOAD_VARIANTS[self._heartbeat_variant_index].hex() or "empty"
-            ),
-            "heartbeat_variant_locked": self._heartbeat_variant_locked,
         }
+
+    @property
+    def consecutive_auth_failures(self) -> int:
+        """How many authentication attempts have failed back-to-back."""
+        return self._consecutive_auth_failures
 
     def get_connection_status(self) -> dict[str, Any]:
         return {
@@ -1096,6 +1216,12 @@ class ZeekrBleClient:
             "unsupported_opcodes": sorted(
                 f"0x{op:02X}" for op in self._unsupported_opcodes
             ),
+            "resting_opcodes": sorted(
+                f"0x{op:02X}"
+                for op, until in self._opcode_backoff_until.items()
+                if until > time.monotonic()
+            ),
+            "consecutive_auth_failures": self._consecutive_auth_failures,
             "opcodes_ever_answered": sorted(
                 f"0x{op:02X}" for op in self._opcodes_ever_answered
             ),

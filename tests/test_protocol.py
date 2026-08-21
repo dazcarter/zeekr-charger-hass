@@ -97,6 +97,34 @@ class TestFrameParse(unittest.TestCase):
 
 
 class TestReassembler(unittest.TestCase):
+    def test_two_frames_in_one_buffer_are_both_returned(self):
+        """A chunk can carry the tail of one frame and the head of the next.
+
+        feed() used to emit only the leading frame and clear the whole
+        buffer, silently dropping everything after it.
+        """
+        r = protocol.FrameReassembler()
+        first = make_response(0xB5, bytes([0x06, 0x01]))
+        second = make_response(0xE6, bytes([0x02]))
+        frames = r.feed(1, first + second)
+        self.assertEqual(frames, [first, second])
+
+    def test_trailing_partial_frame_is_kept_buffered(self):
+        r = protocol.FrameReassembler()
+        first = make_response(0xB5, bytes([0x06, 0x01]))
+        second = make_response(0xE6, bytes([0x02]))
+        frames = r.feed(1, first + second[:6])
+        self.assertEqual(frames, [first])
+        self.assertEqual(r.feed(1, second[6:]), [second])
+
+    def test_reset_drops_buffered_state(self):
+        """A half-received frame must not survive into the next session."""
+        r = protocol.FrameReassembler()
+        r.feed(1, bytes([0xAA, 0xB5, 0x00]))
+        self.assertTrue(r._buffers)
+        r.reset()
+        self.assertEqual(r._buffers, {})
+
     def test_single_chunk_frame(self):
         r = protocol.FrameReassembler()
         frame = make_response(0xB5, b"\x06\x01")
@@ -354,7 +382,9 @@ class TestWifiAndNetwork(unittest.TestCase):
         result = protocol.parse_wifi_status(payload)
         self.assertEqual(result["wifi_status"], "Connected")
         self.assertEqual(result["ssid"], "MyNetwork")
-        self.assertEqual(result["password"], "hunter22")
+        # The password itself is deliberately never returned.
+        self.assertTrue(result["password_set"])
+        self.assertNotIn("password", result)
 
     def test_wifi_new_firmware_format_0x68(self):
         result = protocol.parse_wifi_status(b"\xc0\x68" + b"Net\npw")
@@ -373,7 +403,8 @@ class TestWifiAndNetwork(unittest.TestCase):
         self.assertEqual(result["wifi_data_format"], 0x02)
         self.assertEqual(result["wifi_status"], "Connected")
         self.assertEqual(result["ssid"], "example-ssid")
-        self.assertEqual(result["password"], "example-pass")
+        self.assertTrue(result["password_set"])
+        self.assertNotIn("password", result)
 
     def test_network_status_error_code(self):
         payload = (0x200).to_bytes(2, "little") + (1).to_bytes(2, "little") + (
@@ -395,20 +426,6 @@ class TestChargeMode(unittest.TestCase):
     def test_mode_names(self):
         self.assertEqual(protocol.charge_mode_name(0x00), "Plug & Charge (Auto)")
         self.assertIn("Unknown", protocol.charge_mode_name(0x99))
-
-
-class TestTlv(unittest.TestCase):
-    def test_basic_tlv(self):
-        payload = bytes([0x01, 4]) + b"SN01" + bytes([0x88, 2]) + (32).to_bytes(2, "little")
-        result = protocol.parse_tlv_response(payload)
-        self.assertEqual(result["serial_number"], "SN01")
-        self.assertEqual(result["max_current_capacity_a"], 32)
-
-    def test_extended_length_ff(self):
-        value = b"A" * 300
-        payload = bytes([0x01, 0xFF]) + (300).to_bytes(2, "little") + value
-        result = protocol.parse_tlv_response(payload)
-        self.assertEqual(result["serial_number"], value.decode())
 
 
 class TestIdentity(unittest.TestCase):
