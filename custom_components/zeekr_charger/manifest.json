@@ -9,5 +9,5 @@
   "iot_class": "local_polling",
   "loggers": ["custom_components.zeekr_charger"],
   "requirements": ["bleak>=0.21.0", "bleak-retry-connector>=1.0.0", "pycryptodome>=3.19.0"],
-  "version": "1.3.0"
+  "version": "1.3.1"
 }

@@ -164,6 +164,7 @@ class ZeekrBleClient:
         self._reconnect_task: Optional[asyncio.Task] = None
         self._connection_monitor_task: Optional[asyncio.Task] = None
         self._reconnect_attempts = 0
+        self._consecutive_auth_failures = 0
         self._max_reconnect_attempts = DEFAULT_RECONNECT_MAX_ATTEMPTS
         self._reconnect_delay = DEFAULT_RECONNECT_INITIAL_DELAY
         self._max_reconnect_delay = DEFAULT_RECONNECT_MAX_DELAY
@@ -448,6 +449,17 @@ class ZeekrBleClient:
                         self._max_reconnect_attempts,
                         delay,
                     )
+                # Auth timeouts (not just BLE drop) degrade the charger's BLE stack.
+                # Back off hard once it's clear auth itself is broken so we stop
+                # hammering it; only a charger power cycle can actually recover.
+                if self._consecutive_auth_failures >= 5:
+                    delay = max(delay, 1800)
+                    _LOGGER.warning(
+                        "BLE stack appears degraded (%d consecutive auth failures) — "
+                        "backing off %.0fs; power cycle the charger to recover",
+                        self._consecutive_auth_failures,
+                        delay,
+                    )
                 await asyncio.sleep(delay)
                 if not self._should_reconnect:
                     return
@@ -468,6 +480,7 @@ class ZeekrBleClient:
         """User-triggered immediate reconnect, bypassing the backoff curve."""
         _LOGGER.info("Force reconnect requested")
         self._reconnect_attempts = 0
+        self._consecutive_auth_failures = 0
         # A manual reconnect is the explicit "try everything again" signal, so
         # re-probe opcodes previously retired as unsupported.
         self._unsupported_opcodes.clear()
@@ -764,11 +777,20 @@ class ZeekrBleClient:
                 _LOGGER.error("Authentication completed without a session token")
                 return False
 
+            self._consecutive_auth_failures = 0
             _LOGGER.info("Authentication successful")
             await self._initial_setup()
             return True
         except asyncio.TimeoutError:
-            _LOGGER.error("Authentication timeout (%.0fs)", AUTH_RESPONSE_TIMEOUT)
+            self._consecutive_auth_failures += 1
+            _LOGGER.error(
+                "Authentication timeout (%.0fs) — %d consecutive failure(s)%s",
+                AUTH_RESPONSE_TIMEOUT,
+                self._consecutive_auth_failures,
+                "; power cycle the charger to recover its BLE stack"
+                if self._consecutive_auth_failures >= 5
+                else "",
+            )
             return False
         except Exception as exc:  # noqa: BLE001
             _LOGGER.error("Authentication failed: %s", exc)
