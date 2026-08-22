@@ -23,11 +23,16 @@ CONF_HEARTBEAT_STALE_THRESHOLD = "heartbeat_stale_threshold"
 
 # Polling
 # Measured on real hardware (2026-08-22): 64 completed cycles in 2071s of
-# connected uptime — ~32s per cycle — against the 15s this used to be set to.
-# Nothing was timing out; four sequential nudged round-trips simply cost that
-# much. Asking for 15s just meant every cycle ran late. 30s is honest about
-# what the link can deliver, and DYNAMIC_QUERY_EVERY_N_CYCLES below cuts the
-# steady-state cycle to two requests so it now fits inside the interval.
+# connected uptime — ~32s apart — against the 15s this used to be set to, so
+# every poll overran its own interval. Four sequential nudged round-trips
+# simply cost that much.
+#
+# With SLOW_QUERY_EVERY_N_CYCLES below, a steady-state poll is one request and
+# measures 2.2s on the same hardware (5.5s on a slow-query cycle), so it now
+# fits inside the interval with room to spare. 30s is deliberately conservative
+# rather than necessary: it keeps a degraded cycle (one that hits the poll
+# budget) from overrunning too. If you want fresher data during a charging
+# session, 15-20s is viable now that the poll itself is short.
 DEFAULT_SCAN_INTERVAL = 30  # seconds between coordinator refresh cycles
 HEARTBEAT_SEND_INTERVAL = 20  # seconds between client-sent 0xB5 keep-alives
 
