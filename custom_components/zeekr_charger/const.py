@@ -28,18 +28,23 @@ CONF_HEARTBEAT_STALE_THRESHOLD = "heartbeat_stale_threshold"
 # simply cost that much.
 #
 # With SLOW_QUERY_EVERY_N_CYCLES below, a steady-state poll is one request and
-# measures 2.2s on the same hardware (5.5s on a slow-query cycle), so it now
-# fits inside the interval with room to spare. 30s is deliberately conservative
-# rather than necessary: it keeps a degraded cycle (one that hits the poll
-# budget) from overrunning too. If you want fresher data during a charging
-# session, 15-20s is viable now that the poll itself is short.
-DEFAULT_SCAN_INTERVAL = 30  # seconds between coordinator refresh cycles
+# measures 2.2s on the same hardware (5.5s on a slow-query cycle), so 15s fits
+# with room to spare and gives usable resolution during a charging session.
+# A degraded cycle — one where the charger drops a reply and a request runs to
+# its full timeout — can still overrun 15s. That is fine: the coordinator
+# schedules the next refresh from the end of the last one, so a slow cycle
+# simply runs late and the next one recovers. What it no longer does is
+# overrun on *every* cycle, which is what the 15s/32s mismatch used to mean.
+DEFAULT_SCAN_INTERVAL = 15  # seconds between coordinator refresh cycles
 HEARTBEAT_SEND_INTERVAL = 20  # seconds between client-sent 0xB5 keep-alives
 
-# Wall-clock ceiling for one poll cycle. Whatever hasn't been fetched when this
-# expires is left at its previous value rather than dragging the cycle past its
-# own interval. Must stay below DEFAULT_SCAN_INTERVAL.
-POLL_BUDGET_SECONDS = 25.0
+# Gate on starting *new* requests within a poll cycle: once this much wall
+# clock has gone, the remaining queries are skipped and keep their previous
+# values. It is not a hard ceiling on poll duration — a request already in
+# flight runs to its own timeout — so worst case is roughly this plus one
+# DEFAULT_RESPONSE_TIMEOUT. Keep it below DEFAULT_SCAN_INTERVAL so a healthy
+# cycle never defers work it had time for.
+POLL_BUDGET_SECONDS = 12.0
 
 # Charge mode and home/grid current config change only when someone changes
 # them, so they don't need re-reading every cycle. Telemetry and power status
