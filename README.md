@@ -127,8 +127,10 @@ power cycle the unit.
 completed cycles in 2071 s — ~32 s per cycle against a 15 s interval, with
 nothing timing out. Four sequential nudged round-trips simply cost that much.
 Charge mode and grid-current config now refresh every 4th cycle instead of
-every cycle, a wall-clock budget caps the cycle, static config refetches are
-throttled, and the interval is an honest 30 s.
+every cycle, a wall-clock budget bounds how much work a cycle takes on, and
+static config refetches are throttled. A steady-state poll now measures **2.2 s**
+on the same hardware (5.5 s on a slow-query cycle), so the 15 s interval it
+always asked for is finally one it can keep.
 
 **`bleak` is no longer pinned in `manifest.json`.** It and
 `bleak-retry-connector` come from Home Assistant core via `bluetooth_adapters`;
