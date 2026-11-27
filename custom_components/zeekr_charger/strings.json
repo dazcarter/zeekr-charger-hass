@@ -31,6 +31,7 @@
         "title": "Zeekr Charger Options",
         "data": {
           "device_address": "BLE MAC address",
+          "phases": "Charger phases (1 or 3)",
           "solar_grid_power_entity": "Grid power sensor (signed W) for solar-surplus charging",
           "grid_power_inverted": "Grid power sign is inverted (positive = exporting)",
           "solar_grid_excludes_charger": "Grid sensor does not measure the charger's own draw",
@@ -42,6 +43,7 @@
           "heartbeat_stale_threshold": "Silence window before forcing a reconnect"
         },
         "data_description": {
+          "phases": "Set to 3 for a three-phase charger. Used for Charging Power (V x I x phases), Phase Status and solar-surplus amps. The charger does not report its phase count reliably.",
           "solar_grid_power_entity": "Normally your whole-home grid import/export sensor. Negative should mean exporting unless you tick the inversion box below.",
           "solar_grid_excludes_charger": "Tick only if the sensor above is wired so it never sees the charger's load (for example a CT on the inverter rather than the grid tail). Leave unticked for a normal whole-home grid sensor, or the loop will only ever use half your surplus."
         }

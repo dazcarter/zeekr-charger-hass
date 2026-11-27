@@ -15,6 +15,7 @@ CONF_SOLAR_GRID_POWER_ENTITY = "solar_grid_power_entity"
 CONF_SOLAR_BATTERY_SOC_ENTITY = "solar_battery_soc_entity"
 CONF_GRID_POWER_INVERTED = "grid_power_inverted"
 CONF_SOLAR_GRID_EXCLUDES_CHARGER = "solar_grid_excludes_charger"
+CONF_PHASES = "phases"
 CONF_RESPONSE_TIMEOUT = "response_timeout"
 CONF_RECONNECT_MAX_ATTEMPTS = "reconnect_max_attempts"
 CONF_RECONNECT_INITIAL_DELAY = "reconnect_initial_delay"
@@ -113,8 +114,7 @@ SOLAR_MAX_CURRENT_CEILING = 63
 
 # Solar-surplus (PV diversion) charging
 # Assumed single-phase AU mains voltage, used to convert surplus watts to amps.
-# Only validated against single-phase chargers; 3-phase installs would need
-# this divided across phases.
+# Surplus is divided across the configured phase count (CONF_PHASES).
 SOLAR_ASSUMED_VOLTAGE = 230
 SOLAR_DEFAULT_POLL_INTERVAL = 60  # seconds between control-loop ticks ("gentle")
 SOLAR_DEFAULT_STEP_A = 2  # max amps the loop moves the limit per tick

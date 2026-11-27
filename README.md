@@ -225,8 +225,10 @@ retry immediately and re-probe any opcode previously marked unsupported.
 - **Tested:** single-phase 7 kW Zeekr "Nora" (`EC0000XX`), firmware V1.0 /
   software V1.1.0, via ESPHome BLE proxy.
 - **Likely compatible:** other Raedian-built variants using the same protocol.
-- **Untested:** 11 kW / 3-phase models. The solar controller assumes
-  single-phase 230 V when converting watts to amps.
+- **Untested:** 11 kW / 3-phase models. Set **Charger phases = 3** in the options: Charging Power becomes
+  V x I x 3 and the solar controller splits surplus across the phases
+  (assuming 230 V per phase). The charger doesn't report its phase count, so
+  it is a setting, not auto-detected.
 
 Not implemented: WiFi credential writing (`D2`), network mode (`D4`), RFID
 (`D0`), meter config (`F1`/`F2`), OTA (`B9`/`BA`/`BB`). The OTA opcodes are

@@ -179,6 +179,14 @@ class TestSurplusMath(unittest.TestCase):
         run(ctrl._tick())
         self.assertEqual(ctrl.status.target_current_a, 20)
 
+    def test_three_phase_splits_surplus_across_phases(self):
+        """6.9 kW over three 230 V phases is 10 A per phase, not 30 A."""
+        ctrl, _client, _c = build(
+            grid_w=-6900, limit=6, draw_a=6, grid_excludes_charger=True, phases=3
+        )
+        run(ctrl._tick())
+        self.assertEqual(ctrl.status.target_current_a, 10)
+
     def test_inverted_sign_convention(self):
         ctrl, _client, _c = build(grid_w=4600, limit=6, grid_power_inverted=True)
         run(ctrl._tick())

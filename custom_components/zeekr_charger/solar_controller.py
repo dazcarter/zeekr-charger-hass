@@ -62,6 +62,7 @@ class SolarControllerSettings:
     # True when the grid sensor does NOT see the charger's own draw — see the
     # module docstring. Default False: a grid-tail sensor is the normal case.
     grid_excludes_charger: bool = False
+    phases: int = 1  # surplus watts are shared across this many phases
     battery_priority_soc: float = SOLAR_DEFAULT_BATTERY_PRIORITY_SOC
     min_current_a: int = MIN_CHARGE_RATE
     max_current_a: int = 32
@@ -182,7 +183,7 @@ class ZeekrSolarController:
         self.status.available_surplus_w = surplus_w
         self.status.withheld_for_battery_priority = withheld_for_battery
 
-        surplus_a = surplus_w / SOLAR_ASSUMED_VOLTAGE
+        surplus_a = surplus_w / (SOLAR_ASSUMED_VOLTAGE * self.settings.phases)
         if withheld_for_battery:
             # The home battery has first claim until it clears its threshold,
             # so the car's entitlement is zero — not "leave it where it is".

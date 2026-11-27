@@ -18,6 +18,7 @@ from .const import (
     CONF_DEVICE_ADDRESS,
     CONF_GRID_POWER_INVERTED,
     CONF_SOLAR_GRID_EXCLUDES_CHARGER,
+    CONF_PHASES,
     CONF_HEARTBEAT_STALE_THRESHOLD,
     CONF_RECONNECT_INITIAL_DELAY,
     CONF_RECONNECT_MAX_ATTEMPTS,
@@ -199,6 +200,7 @@ def _apply_options(entry: ConfigEntry, runtime: ZeekrRuntimeData) -> None:
     runtime.solar_controller.settings.grid_power_inverted = bool(
         options.get(CONF_GRID_POWER_INVERTED, False)
     )
+    runtime.solar_controller.settings.phases = 3 if str(options.get(CONF_PHASES, 1)) == "3" else 1
     runtime.solar_controller.settings.grid_excludes_charger = bool(
         options.get(CONF_SOLAR_GRID_EXCLUDES_CHARGER, False)
     )

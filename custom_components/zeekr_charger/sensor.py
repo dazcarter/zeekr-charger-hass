@@ -27,6 +27,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import protocol
 from . import ZeekrConfigEntry
+from .const import CONF_PHASES
 from .coordinator import ZeekrChargerCoordinator
 from .entity import ZeekrChargerEntity
 
@@ -73,7 +74,15 @@ def _protection_flag(key: str) -> Callable[[ZeekrChargerCoordinator], str | None
     return getter
 
 
+def _phases(coordinator: ZeekrChargerCoordinator) -> int:
+    """User-configured phase count (the charger does not report it reliably)."""
+    entry = coordinator.config_entry
+    return 3 if entry and str(entry.options.get(CONF_PHASES, 1)) == "3" else 1
+
+
 def _phase_status(coordinator: ZeekrChargerCoordinator) -> str | None:
+    if _phases(coordinator) == 3:
+        return "Three Phase"
     phase_flags = _data(coordinator).get("telemetry", {}).get("phase_flags")
     if phase_flags is None:
         return None
@@ -471,10 +480,10 @@ SENSORS: tuple[ZeekrSensorDescription, ...] = (
         native_unit_of_measurement=UnitOfPower.WATT,
         device_class=SensorDeviceClass.POWER,
         state_class=SensorStateClass.MEASUREMENT,
-        # V x I from telemetry. Both are None when idle (session ended), so
-        # power reads 0 rather than a stale figure.
+        # V x I x phases from telemetry (V and I are per-phase). Both are None
+        # when idle (session ended), so power reads 0 rather than a stale figure.
         value_fn=lambda c: (
-            round(v * i)
+            round(v * i * _phases(c))
             if (v := _data(c).get("telemetry", {}).get("voltage_v")) is not None
             and (i := _data(c).get("telemetry", {}).get("current_a")) is not None
             else 0

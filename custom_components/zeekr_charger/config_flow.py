@@ -19,6 +19,7 @@ from .const import (
     CONF_GRID_POWER_INVERTED,
     CONF_SOLAR_GRID_EXCLUDES_CHARGER,
     CONF_HEARTBEAT_STALE_THRESHOLD,
+    CONF_PHASES,
     CONF_RECONNECT_INITIAL_DELAY,
     CONF_RECONNECT_MAX_ATTEMPTS,
     CONF_RECONNECT_MAX_DELAY,
@@ -180,6 +181,13 @@ class ZeekrChargerOptionsFlow(config_entries.OptionsFlow):
                         or self.config_entry.data.get(CONF_DEVICE_ADDRESS)
                     },
                 ): str,
+                vol.Optional(
+                    CONF_PHASES, default=str(options.get(CONF_PHASES, 1))
+                ): selector.SelectSelector(
+                    selector.SelectSelectorConfig(
+                        options=["1", "3"], mode=selector.SelectSelectorMode.DROPDOWN
+                    )
+                ),
                 vol.Optional(
                     CONF_SOLAR_GRID_POWER_ENTITY,
                     description={

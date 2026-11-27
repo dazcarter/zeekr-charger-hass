@@ -56,6 +56,7 @@ async def async_get_config_entry_diagnostics(
             "solar": {
                 "enabled": solar.settings.enabled,
                 "grid_excludes_charger": solar.settings.grid_excludes_charger,
+                "phases": solar.settings.phases,
                 "grid_power_inverted": solar.settings.grid_power_inverted,
                 "min_current_a": solar.settings.min_current_a,
                 "max_current_a": solar.settings.max_current_a,
